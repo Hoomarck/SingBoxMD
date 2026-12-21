@@ -79,6 +79,40 @@ jobs:
       SING_BOX_VERSION: ${{ needs.resolve.outputs.version }}
       VARIANT: ${{ matrix.variant }}
     steps:
+      - name: Free disk space and relocate Go caches
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Disk before cleanup:"
+          df -h
+
+          # 删除构建 libbox.aar 不需要的预装大件
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /opt/hostedtoolcache/CodeQL
+          # Android SDK 只删模拟器镜像/emulator/旧 NDK，保留 SDK 和 platforms
+          sudo rm -rf /usr/local/lib/android/sdk/system-images
+          sudo rm -rf /usr/local/lib/android/sdk/emulator
+          sudo rm -rf /usr/local/lib/android/sdk/ndk/* || true
+          docker system prune -af --volumes || true
+          sudo apt-get clean
+
+          # 如果 /mnt 是较大的可写卷，把 Go 构建/模块缓存移过去
+          if [ -d /mnt ] && [ "$(df -Pm /mnt 2>/dev/null | awk 'NR==2 {print $4}' || echo 0)" -gt 10000 ]; then
+            sudo mkdir -p /mnt/go-build /mnt/go-mod
+            sudo chown -R "$(id -u):$(id -g)" /mnt/go-build /mnt/go-mod
+            echo "GOCACHE=/mnt/go-build" >> "$GITHUB_ENV"
+            echo "GOMODCACHE=/mnt/go-mod" >> "$GITHUB_ENV"
+            echo "Go caches relocated to /mnt"
+          else
+            echo "GOCACHE=$HOME/.cache/go-build" >> "$GITHUB_ENV"
+            echo "GOMODCACHE=$HOME/go/pkg/mod" >> "$GITHUB_ENV"
+            echo "/mnt not large/writable; keeping default Go cache paths"
+          fi
+
+          echo "Disk after cleanup:"
+          df -h
+
       - name: Checkout official sing-box tag (read-only upstream)
         uses: actions/checkout@v4
         with:
