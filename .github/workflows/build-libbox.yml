@@ -1,0 +1,200 @@
+name: Build libbox AAR
+
+# Builds the unmodified official SagerNet/sing-box sources. No upstream Go file
+# is patched and no -tags override is passed: each upstream builder owns its
+# release-appropriate tag set (including the 1.14 -> 1.15 gVisor change).
+on:
+  workflow_dispatch:
+    inputs:
+      sing_box_version:
+        description: 'Official tag without "v" (1.14.10, 1.15.0-beta.4), or latest-1.14 for newest stable 1.14.x'
+        required: true
+        default: 'latest-1.14'
+        type: string
+  workflow_call:
+    inputs:
+      sing_box_version:
+        description: 'Official SagerNet/sing-box version or latest-1.14'
+        required: false
+        default: 'latest-1.14'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-libbox-${{ github.ref }}-${{ inputs.sing_box_version || 'latest-1.14' }}
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    name: Resolve official tag
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Resolve newest stable 1.14.x or validate requested tag
+        id: version
+        env:
+          REQUESTED_VERSION: ${{ inputs.sing_box_version || 'latest-1.14' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          requested="${REQUESTED_VERSION:-latest-1.14}"
+          repo="https://github.com/SagerNet/sing-box.git"
+          if [[ "$requested" == "latest-1.14" || "$requested" == "latest" ]]; then
+            version="$(
+              git ls-remote --tags --refs "$repo" 'refs/tags/v1.14.*' \
+                | sed 's#.*refs/tags/v##' \
+                | grep -E '^1\.14\.[0-9]+$' \
+                | sort -V \
+                | tail -n 1
+            )"
+          else
+            version="${requested#v}"
+            if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::Invalid sing_box_version: ${requested}"
+              exit 1
+            fi
+          fi
+          if [[ -z "$version" ]]; then
+            echo "::error::No matching official tag was found."
+            exit 1
+          fi
+          git ls-remote --exit-code --tags "$repo" "refs/tags/v${version}" >/dev/null
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "Building SagerNet/sing-box v${version}"
+
+  build-libbox:
+    name: libbox.aar (${{ matrix.variant }})
+    needs: resolve
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        variant:
+          - arm64
+          - universal
+    env:
+      SING_BOX_VERSION: ${{ needs.resolve.outputs.version }}
+      VARIANT: ${{ matrix.variant }}
+    steps:
+      - name: Checkout official sing-box tag (read-only upstream)
+        uses: actions/checkout@v4
+        with:
+          repository: SagerNet/sing-box
+          ref: refs/tags/v${{ needs.resolve.outputs.version }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Detect upstream builder shipped by this tag
+        id: builder
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f cmd/internal/build_libbox/main.go ]]; then
+            echo "kind=gomobile" >> "$GITHUB_OUTPUT"
+            echo "go_version=1.26.12" >> "$GITHUB_OUTPUT"
+          elif [[ -f cmd/internal/build/main.go && -f experimental/libbox/ffi.json ]]; then
+            # v1.15 previews replaced build_libbox with sing-ffi; follow the
+            # builder and default tag set shipped in that official tag.
+            echo "kind=sing-ffi" >> "$GITHUB_OUTPUT"
+            echo "go_version=1.27.5" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Unsupported upstream layout: neither build_libbox nor sing-ffi was found."
+            exit 1
+          fi
+
+      - name: Set up Go ${{ steps.builder.outputs.go_version }}
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ steps.builder.outputs.go_version }}
+          cache: false
+
+      - name: Set up Temurin JDK 17 (required by gomobile)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android NDK r28
+        id: setup-ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r28
+
+      - name: Set up Kotlin 2.4.10 for sing-ffi previews
+        if: steps.builder.outputs.kind == 'sing-ffi'
+        working-directory: ${{ runner.temp }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 https://github.com/JetBrains/kotlin/releases/download/v2.4.10/kotlin-compiler-2.4.10.zip -o kotlin.zip
+          echo '473dd66c7a3ef4b182065b3da670466c1bf2773a9dbb0ed8b33a39fe9d4f876d  kotlin.zip' | sha256sum -c -
+          unzip -q kotlin.zip
+          rm kotlin.zip
+          echo "$PWD/kotlinc/bin" >> "$GITHUB_PATH"
+          echo "KOTLIN_HOME=$PWD/kotlinc" >> "$GITHUB_ENV"
+
+      - name: Install upstream gomobile tools for build_libbox
+        if: steps.builder.outputs.kind == 'gomobile'
+        shell: bash
+        run: |
+          set -euo pipefail
+          go install -v github.com/sagernet/gomobile/cmd/gomobile@v0.1.13
+          go install -v github.com/sagernet/gomobile/cmd/gobind@v0.1.13
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Build libbox.aar with upstream defaults
+        shell: bash
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          GOTOOLCHAIN: local
+        run: |
+          set -euo pipefail
+          export PATH="$PATH:$(go env GOPATH)/bin"
+          mkdir -p "dist/${VARIANT}"
+          if [[ "${{ steps.builder.outputs.kind }}" == "gomobile" ]]; then
+            # 1.14.x path. -platform selects ABIs only; -tags is never passed.
+            if [[ "$VARIANT" == "arm64" ]]; then
+              go run ./cmd/internal/build_libbox -target android -platform android/arm64
+            else
+              go run ./cmd/internal/build_libbox -target android
+            fi
+            test -s libbox.aar
+            cp libbox.aar "dist/${VARIANT}/libbox.aar"
+          else
+            # v1.15 preview compatibility path; tags come from ffi.json.
+            if [[ "$VARIANT" == "arm64" ]]; then
+              go tool sing-ffi build experimental/libbox/ffi.json \
+                --set "VERSION=${SING_BOX_VERSION}" \
+                --set "OUT=${GITHUB_WORKSPACE}/dist/${VARIANT}" \
+                --target android/arm64 \
+                --platform android
+            else
+              go tool sing-ffi build experimental/libbox/ffi.json \
+                --set "VERSION=${SING_BOX_VERSION}" \
+                --set "OUT=${GITHUB_WORKSPACE}/dist/${VARIANT}" \
+                --platform android
+            fi
+          fi
+          test -s "dist/${VARIANT}/libbox.aar"
+
+      - name: Verify native ABIs inside libbox.aar
+        shell: bash
+        run: |
+          set -euo pipefail
+          aar="dist/${VARIANT}/libbox.aar"
+          unzip -l "$aar" | grep -q 'jni/arm64-v8a/libbox.so'
+          if [[ "$VARIANT" == "universal" ]]; then
+            unzip -l "$aar" | grep -q 'jni/x86_64/libbox.so'
+          fi
+          ls -lh "$aar"
+
+      - name: Upload libbox-${{ matrix.variant }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: libbox-android-${{ matrix.variant }}
+          path: dist/${{ matrix.variant }}/libbox.aar
+          if-no-files-found: error
+          retention-days: 14

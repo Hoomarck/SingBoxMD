@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">SingboxMD</string>
+    <string name="shell_status">原生 Android 客户端 · Phase 1 工程骨架</string>
+</resources>

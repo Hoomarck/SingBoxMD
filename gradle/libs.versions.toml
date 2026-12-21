@@ -1,0 +1,57 @@
+[versions]
+# Build toolchain — AGP 9 uses its built-in Kotlin for Android modules.
+agp = "9.5.3"
+kotlin = "2.2.10"
+
+# Material 3 Expressive — verified, not guessed:
+#   * Material3 1.5.0 (stable) AAR requires minCompileSdk=37 -> incompatible.
+#   * Material3 1.4.0 (stable) keeps MaterialExpressiveTheme/MotionScheme internal.
+#   * Material3 1.5.0-alpha19+ also requires minCompileSdk=37.
+# 1.5.0-alpha18 is the last 1.5.0 build with public expressive APIs whose AAR
+# metadata accepts compileSdk 35/36. BOM 2026.04.01 pins the compatible stable
+# Compose UI/foundation/runtime 1.11.0 train; Material3 is pinned explicitly
+# (BOM's own 1.4.0 recommendation is intentionally overridden).
+composeBom = "2026.04.01"
+material3 = "1.5.0-alpha18"
+activityCompose = "1.10.1"
+appcompat = "1.7.1"
+lifecycle = "2.9.1"
+navigationCompose = "2.9.1"
+
+# Minimal non-UI libraries planned for the next phases.
+coroutines = "1.10.2"
+serializationJson = "1.9.0"
+okhttp = "5.3.2"
+camerax = "1.5.0"
+zxing = "3.5.3"
+junit = "4.13.2"
+
+[libraries]
+androidx-compose-bom = { module = "androidx.compose:compose-bom", version.ref = "composeBom" }
+androidx-compose-material3 = { module = "androidx.compose.material3:material3", version.ref = "material3" }
+androidx-compose-ui = { module = "androidx.compose.ui:ui" }
+androidx-compose-ui-tooling = { module = "androidx.compose.ui:ui-tooling" }
+androidx-compose-ui-tooling-preview = { module = "androidx.compose.ui:ui-tooling-preview" }
+androidx-activity-compose = { module = "androidx.activity:activity-compose", version.ref = "activityCompose" }
+androidx-appcompat = { module = "androidx.appcompat:appcompat", version.ref = "appcompat" }
+androidx-lifecycle-runtime-compose = { module = "androidx.lifecycle:lifecycle-runtime-compose", version.ref = "lifecycle" }
+androidx-navigation-compose = { module = "androidx.navigation:navigation-compose", version.ref = "navigationCompose" }
+
+kotlinx-coroutines-core = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-core", version.ref = "coroutines" }
+kotlinx-coroutines-android = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-android", version.ref = "coroutines" }
+kotlinx-serialization-json = { module = "org.jetbrains.kotlinx:kotlinx-serialization-json", version.ref = "serializationJson" }
+okhttp = { module = "com.squareup.okhttp3:okhttp", version.ref = "okhttp" }
+
+androidx-camera-core = { module = "androidx.camera:camera-core", version.ref = "camerax" }
+androidx-camera-camera2 = { module = "androidx.camera:camera-camera2", version.ref = "camerax" }
+androidx-camera-lifecycle = { module = "androidx.camera:camera-lifecycle", version.ref = "camerax" }
+androidx-camera-view = { module = "androidx.camera:camera-view", version.ref = "camerax" }
+zxing-core = { module = "com.google.zxing:core", version.ref = "zxing" }
+
+junit = { module = "junit:junit", version.ref = "junit" }
+
+[plugins]
+android-application = { id = "com.android.application", version.ref = "agp" }
+kotlin-jvm = { id = "org.jetbrains.kotlin.jvm", version.ref = "kotlin" }
+kotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }
+kotlin-serialization = { id = "org.jetbrains.kotlin.plugin.serialization", version.ref = "kotlin" }

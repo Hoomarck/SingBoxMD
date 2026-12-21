@@ -1,0 +1,224 @@
+name: Release APK
+
+# Phase 1 publishing skeleton. It compiles libbox from the official tag,
+# stages app/libs/libbox.aar and runs the normal Android release task.
+# Native-library wiring and release hardening are completed in Phase 4.
+on:
+  workflow_dispatch:
+    inputs:
+      variant:
+        description: 'APK variant to build (arm64-v8a is the default release artifact)'
+        required: true
+        default: 'arm64-v8a'
+        type: choice
+        options:
+          - arm64-v8a
+          - universal
+          - all
+      version_name:
+        description: 'Release version/tag, for example v1.0.0'
+        required: true
+        default: 'v0.1.0-phase1'
+        type: string
+      sing_box_version:
+        description: 'Official sing-box version or latest-1.14'
+        required: true
+        default: 'latest-1.14'
+        type: string
+      publish_release:
+        description: 'Create a draft GitHub Release with the APK assets'
+        required: false
+        default: false
+        type: boolean
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-apk-${{ github.ref }}-${{ inputs.version_name || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Prepare release matrix
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      version_name: ${{ steps.matrix.outputs.version_name }}
+    steps:
+      - name: Select APK variants
+        id: matrix
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REQUESTED_VARIANT: ${{ inputs.variant || 'arm64-v8a' }}
+          REQUESTED_VERSION: ${{ inputs.version_name || github.ref_name }}
+        run: |
+          set -euo pipefail
+          version_name="${REQUESTED_VERSION:-v0.1.0-phase1}"
+          if [[ ! "$version_name" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+            echo "::error::version_name must start with v and contain only letters, digits, dot, underscore or hyphen."
+            exit 1
+          fi
+          arm64='{"variant":"arm64-v8a","libbox_artifact":"libbox-android-arm64"}'
+          universal='{"variant":"universal","libbox_artifact":"libbox-android-universal"}'
+          if [[ "$EVENT_NAME" == "push" || "$REQUESTED_VARIANT" == "all" ]]; then
+            matrix="[${arm64},${universal}]"
+          elif [[ "$REQUESTED_VARIANT" == "universal" ]]; then
+            matrix="[${universal}]"
+          else
+            matrix="[${arm64}]"
+          fi
+          echo "matrix=${matrix}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${version_name}" >> "$GITHUB_OUTPUT"
+          echo "Release ${version_name}: ${matrix}"
+
+  build-libbox:
+    name: Build official libbox
+    uses: ./.github/workflows/build-libbox.yml
+    with:
+      sing_box_version: ${{ inputs.sing_box_version || 'latest-1.14' }}
+
+  build-apk:
+    name: APK (${{ matrix.variant }})
+    needs:
+      - prepare
+      - build-libbox
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    env:
+      VARIANT: ${{ matrix.variant }}
+      VERSION_NAME: ${{ needs.prepare.outputs.version_name }}
+    steps:
+      - name: Checkout SingboxMD
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Temurin JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android platform 36
+        shell: bash
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager --install 'platforms;android-36' 'build-tools;36.0.0' >/dev/null
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Download matching libbox.aar
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.libbox_artifact }}
+          path: app/libs
+
+      - name: Stage libbox.aar for Phase 4 integration
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s app/libs/libbox.aar
+          ls -lh app/libs/libbox.aar
+
+      - name: Assemble release APK
+        shell: bash
+        env:
+          SING_BOX_VERSION: ${{ inputs.sing_box_version || 'latest-1.14' }}
+        run: |
+          set -euo pipefail
+          ./gradlew :app:assembleRelease --no-daemon --console=plain \
+            -Psingboxmd.abiVariant="${VARIANT}" \
+            -Psingboxmd.singBoxVersion="${SING_BOX_VERSION}"
+
+      - name: Package and optionally sign APK
+        id: package
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          apk="$(find app/build/outputs/apk/release -maxdepth 1 -type f -name '*.apk' | sort | head -n 1)"
+          test -n "$apk"
+          output="artifacts/SingboxMD-${VERSION_NAME}-${VARIANT}.apk"
+          if [[ -n "${ANDROID_KEYSTORE_BASE64:-}" ]]; then
+            keystore="${RUNNER_TEMP}/singboxmd-release.keystore"
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+            apksigner="$(find "${ANDROID_HOME}/build-tools" -type f -name apksigner | sort -V | tail -n 1)"
+            test -x "$apksigner"
+            "$apksigner" sign \
+              --ks "$keystore" \
+              --ks-pass env:ANDROID_KEYSTORE_PASSWORD \
+              --ks-key-alias "$ANDROID_KEY_ALIAS" \
+              --key-pass env:ANDROID_KEY_PASSWORD \
+              --out "$output" \
+              "$apk"
+            "$apksigner" verify --verbose "$output"
+            rm -f "$keystore"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            cp "$apk" "$output"
+            echo "::warning::Signing secrets are absent; ${output} is unsigned and intended for pipeline verification only."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "path=${output}" >> "$GITHUB_OUTPUT"
+          ls -lh artifacts
+
+      - name: Upload ${{ matrix.variant }} APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-${{ matrix.variant }}
+          path: artifacts/*
+          if-no-files-found: error
+          retention-days: 14
+
+  publish-draft:
+    name: Publish draft GitHub Release
+    needs:
+      - prepare
+      - build-apk
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download packaged APKs
+        uses: actions/download-artifact@v4
+        with:
+          pattern: apk-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.version_name }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          ls -lh release-assets
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" release-assets/* --clobber
+          else
+            gh release create "$RELEASE_TAG" release-assets/* \
+              --draft \
+              --title "SingboxMD ${RELEASE_TAG}" \
+              --generate-notes
+          fi
