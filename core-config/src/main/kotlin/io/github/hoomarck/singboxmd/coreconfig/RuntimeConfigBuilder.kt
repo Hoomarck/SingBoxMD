@@ -6,7 +6,6 @@ import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
-import java.nio.file.StandardOpenOption
 
 /**
  * Pure-JVM Android runtime configuration composer.
@@ -64,7 +63,12 @@ class RuntimeConfigBuilder {
         AndroidConfigProfile.applySelectorDefaults(root, options.lastSelectedNodes, notes)
         AndroidConfigProfile.ensureCacheFile(root, options, notes)
         AndroidConfigProfile.ensureDnsStrategy(root, options.enableIpv6, notes)
-        val mixedPort = AndroidConfigProfile.ensureMixedInbound(root, options.localProxyEnabled, notes)
+        val mixedPort = AndroidConfigProfile.ensureMixedInbound(
+            root,
+            options.localProxyEnabled,
+            options.localProxyPort,
+            notes,
+        )
         AndroidConfigProfile.applyRuleSetPaths(root, options, notes)
 
         val config = root.toJsonElement() as JsonObject
@@ -115,7 +119,7 @@ class RuntimeConfigBuilder {
         preMixinText: String? = null,
         postMixinText: String? = null,
     ): RuntimeConfigResult {
-        val profile = parseConfig(Files.readString(profilePath, StandardCharsets.UTF_8))
+        val profile = parseConfig(JvmFileCompat.readText(profilePath, StandardCharsets.UTF_8))
         return build(profile, options, preMixinText, postMixinText)
     }
 
@@ -137,7 +141,7 @@ class RuntimeConfigBuilder {
                 return
             }
             try {
-                Files.readString(file, StandardCharsets.UTF_8)
+                JvmFileCompat.readText(file, StandardCharsets.UTF_8)
             } catch (error: Exception) {
                 notes.add("[警告] 全局${label}拓展读取失败，已跳过：${error.message}")
                 return
@@ -166,14 +170,7 @@ class RuntimeConfigBuilder {
         if (parent != null) Files.createDirectories(parent)
         val temp = target.resolveSibling(target.fileName.toString() + ".tmp")
         try {
-            Files.writeString(
-                temp,
-                json,
-                StandardCharsets.UTF_8,
-                StandardOpenOption.CREATE,
-                StandardOpenOption.TRUNCATE_EXISTING,
-                StandardOpenOption.WRITE,
-            )
+            JvmFileCompat.writeText(temp, json, StandardCharsets.UTF_8)
             try {
                 Files.move(temp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
             } catch (_: AtomicMoveNotSupportedException) {

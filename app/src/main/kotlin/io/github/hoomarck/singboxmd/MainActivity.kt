@@ -1,69 +1,57 @@
 package io.github.hoomarck.singboxmd
 
 import android.os.Bundle
-import androidx.activity.ComponentActivity
-import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.safeDrawingPadding
-import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
-import androidx.compose.material3.MaterialExpressiveTheme
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.MotionScheme
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.unit.dp
+import androidx.activity.compose.setContent
+import androidx.appcompat.app.AppCompatActivity
+import io.github.hoomarck.singboxmd.coresync.AppSettingsAstStore
+import io.github.hoomarck.singboxmd.ui.AppController
+import io.github.hoomarck.singboxmd.ui.AppLocales
+import io.github.hoomarck.singboxmd.ui.SingboxMdApp
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 
 /**
- * Phase 1 launcher shell only. Product navigation and features are intentionally absent.
+ * Single-Activity host. It extends AppCompatActivity so AppCompat can apply
+ * per-app locales immediately and persist them on Android 10-12 through the
+ * autoStoreLocales metadata service registered in the manifest.
  *
- * Keeping one real MaterialExpressiveTheme + MotionScheme.expressive() call here makes
- * the MD3E dependency pin a compile-time check instead of a comment-only promise.
+ * The activity owns only main-process UI state. The VPN runs in the isolated
+ * :bg process and keeps running when this activity stops.
  */
-class MainActivity : ComponentActivity() {
+class MainActivity : AppCompatActivity() {
+    private lateinit var controller: AppController
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        applyStoredLocale()
         enableEdgeToEdge()
+        controller = AppController(application)
         setContent {
-            SingboxMdShell()
+            SingboxMdApp(controller)
         }
     }
-}
 
-@OptIn(ExperimentalMaterial3ExpressiveApi::class)
-@Composable
-private fun SingboxMdShell() {
-    MaterialExpressiveTheme(
-        motionScheme = MotionScheme.expressive(),
-    ) {
-        Surface(
-            modifier = Modifier.fillMaxSize(),
-            color = MaterialTheme.colorScheme.background,
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .safeDrawingPadding(),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
-            ) {
-                Text(
-                    text = stringResource(R.string.app_name),
-                    style = MaterialTheme.typography.headlineLarge,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
-                Text(
-                    text = stringResource(R.string.shell_status),
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        }
+    override fun onStart() {
+        super.onStart()
+        controller.onForeground()
+    }
+
+    override fun onStop() {
+        controller.onBackground()
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        if (::controller.isInitialized) controller.close()
+        super.onDestroy()
+    }
+
+    private fun applyStoredLocale() {
+        val root = runCatching {
+            AppSettingsAstStore(filesDir.toPath()).readSharedSettings()
+        }.getOrNull()
+        val raw = (root?.get("Language") as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+        runCatching { AppLocales.apply(AppLocales.normalize(raw)) }
     }
 }

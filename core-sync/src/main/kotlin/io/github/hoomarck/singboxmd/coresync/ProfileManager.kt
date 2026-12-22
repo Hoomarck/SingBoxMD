@@ -1,0 +1,402 @@
+package io.github.hoomarck.singboxmd.coresync
+
+import io.github.hoomarck.singboxmd.coreconfig.ConfigSyntaxException
+import io.github.hoomarck.singboxmd.coreconfig.ProfileItem
+import io.github.hoomarck.singboxmd.coreconfig.ProfileStore
+import io.github.hoomarck.singboxmd.coreconfig.SharedJson
+import io.github.hoomarck.singboxmd.coreconfig.parseJsonObject
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.Path
+import java.time.Clock
+import java.time.Instant
+import java.time.OffsetDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+import java.util.UUID
+
+/** Subscription-Userinfo fields; each component is optional and missing components keep prior values. */
+data class SubscriptionUserInfo(
+    val uploadBytes: Long? = null,
+    val downloadBytes: Long? = null,
+    val totalBytes: Long? = null,
+    val expireTimestamp: Long? = null,
+)
+
+/** Node count and the first tag-based traffic/expiry fallback hints. */
+data class ProfileSummary(
+    val nodeCount: Int = 0,
+    val trafficHint: String = "",
+    val expireHint: String = "",
+) {
+    companion object {
+        @JvmField
+        val EMPTY: ProfileSummary = ProfileSummary()
+    }
+}
+
+/**
+ * Profile store, transport and summary parsing ported from Windows
+ * ProfileManagerService. Methods are synchronous; Android callers run them on
+ * an IO dispatcher. The HTTP client is injected so MockWebServer can be used.
+ */
+class ProfileManager(
+    private val coreDirectory: Path,
+    private val client: OkHttpClient = OkHttpClient(),
+    private val clock: Clock = Clock.systemUTC(),
+    private val userAgent: String = WINDOWS_USER_AGENT,
+    private val settingsStore: AppSettingsAstStore = AppSettingsAstStore(coreDirectory),
+) {
+    private val profilesDirectory: Path = coreDirectory.resolve("profiles")
+    private val storePath: Path = coreDirectory.resolve("profiles.json")
+    private val mutableProfiles: MutableList<ProfileItem> = ArrayList()
+
+    /** Snapshot of metadata in profiles.json. Active state is exposed separately as activeProfileId. */
+    val profiles: List<ProfileItem> get() = mutableProfiles.toList()
+
+    var activeProfileId: String = ""
+        private set
+
+    val activeProfile: ProfileItem?
+        get() = mutableProfiles.firstOrNull { it.id == activeProfileId }
+
+    fun activeProfilePath(): Path? = activeProfile?.let(::getProfilePath)
+
+    fun getProfilePath(item: ProfileItem): Path {
+        val base = profilesDirectory.toAbsolutePath().normalize()
+        val target = base.resolve(item.fileName).normalize()
+        require(item.fileName.isNotEmpty() && target != base && target.startsWith(base)) {
+            "Invalid profile fileName: ${item.fileName}"
+        }
+        return target
+    }
+
+    /** Loads profiles.json, migrates legacy config.json when empty, and backfills old tag hints. */
+    fun load() {
+        Files.createDirectories(profilesDirectory)
+        activeProfileId = try {
+            (settingsStore.readSharedSettings()["ActiveProfileId"] as? JsonPrimitive)
+                ?.takeIf { it.isString }?.content ?: ""
+        } catch (_: Exception) {
+            ""
+        }
+        mutableProfiles.clear()
+        if (Files.isRegularFile(storePath)) {
+            try {
+                val decoded = SharedJson.decodeFromString(
+                    ProfileStore.serializer(),
+                    FileSupport.readText(storePath),
+                )
+                mutableProfiles.addAll(decoded.profiles)
+            } catch (_: Exception) {
+                mutableProfiles.clear()
+            }
+        }
+        if (mutableProfiles.isEmpty()) {
+            migrateDefaultConfig()
+            return
+        }
+        if (activeProfileId.isEmpty() || mutableProfiles.none { it.id == activeProfileId }) {
+            activeProfileId = mutableProfiles.first().id
+            settingsStore.patchActiveProfileId(activeProfileId)
+        }
+        backfillTagHints()
+    }
+
+    /** Saves the PascalCase profiles.json atomically. ActiveProfileId lives in app_settings.json. */
+    fun save() {
+        val store = ProfileStore(mutableProfiles.toList())
+        Files.createDirectories(coreDirectory)
+        FileSupport.writeTextAtomically(storePath, SharedJson.encodeToString(ProfileStore.serializer(), store))
+    }
+
+    fun findById(id: String): ProfileItem? = mutableProfiles.firstOrNull { it.id == id }
+
+    fun importOnline(name: String, url: String, intervalMinutes: Int): ProfileItem {
+        val id = newId()
+        val fileName = "$id.json"
+        val path = profilesDirectory.resolve(fileName)
+        val downloaded = download(url.trim())
+        val item = ProfileItem(
+            id = id,
+            name = if (name.isBlank()) "订阅 ${mutableProfiles.size + 1}" else name.trim(),
+            isRemote = true,
+            url = url.trim(),
+            fileName = fileName,
+            updateIntervalMinutes = intervalMinutes,
+            lastUpdated = nowText(),
+        ).let { applyUserInfo(it, downloaded.userInfo) }
+            .let { applySummary(it, parseSummaryText(downloaded.text)) }
+        Files.createDirectories(profilesDirectory)
+        FileSupport.writeAtomically(path, downloaded.text.toByteArray(FileSupport.UTF8))
+        mutableProfiles.add(item)
+        save()
+        return item
+    }
+
+    /** Validates and copies a local JSON config into profiles/<generated-id>.json. */
+    fun importLocal(sourcePath: Path, name: String? = null): ProfileItem {
+        val text = FileSupport.readText(sourcePath)
+        validateProfileText(text, sourcePath.toString())
+        val id = newId()
+        val fileName = "$id.json"
+        val target = profilesDirectory.resolve(fileName)
+        Files.createDirectories(profilesDirectory)
+        FileSupport.writeTextAtomically(target, text)
+        val item = ProfileItem(
+            id = id,
+            name = if (name.isNullOrBlank()) sourcePath.fileName.toString().substringBeforeLast('.') else name.trim(),
+            isRemote = false,
+            fileName = fileName,
+            lastUpdated = nowText(),
+        ).let { applySummary(it, parseSummaryText(text)) }
+        mutableProfiles.add(item)
+        save()
+        return item
+    }
+
+    /** Downloads and validates a remote update before replacing its profile file. */
+    fun updateProfile(item: ProfileItem): ProfileItem? {
+        if (!item.isRemote || item.url.isBlank()) return null
+        val target = getProfilePath(item)
+        val downloaded = download(item.url.trim())
+        val updated = applySummary(
+            applyUserInfo(item.copy(lastUpdated = nowText()), downloaded.userInfo),
+            parseSummaryText(downloaded.text),
+        )
+        FileSupport.writeAtomically(target, downloaded.text.toByteArray(FileSupport.UTF8))
+        val index = mutableProfiles.indexOfFirst { it.id == item.id }
+        if (index >= 0) mutableProfiles[index] = updated
+        save()
+        return updated
+    }
+
+    fun isDue(item: ProfileItem, now: Instant = clock.instant()): Boolean {
+        if (!item.isRemote || item.updateIntervalMinutes <= 0) return false
+        val last = item.lastUpdated?.let { value ->
+            try {
+                OffsetDateTime.parse(value).toInstant()
+            } catch (_: Exception) {
+                null
+            }
+        } ?: return true
+        return now.toEpochMilli() - last.toEpochMilli() >= item.updateIntervalMinutes * 60_000L
+    }
+
+    fun setActive(item: ProfileItem): Boolean {
+        if (item.id == activeProfileId) return false
+        val found = findById(item.id) ?: return false
+        mutableProfiles.replaceAll { current -> if (current.id == found.id) found else current }
+        activeProfileId = found.id
+        settingsStore.patchActiveProfileId(activeProfileId)
+        save()
+        return true
+    }
+
+    fun delete(item: ProfileItem): Boolean {
+        val index = mutableProfiles.indexOfFirst { it.id == item.id }
+        if (index < 0) return false
+        val stored = mutableProfiles[index]
+        try {
+            Files.deleteIfExists(getProfilePath(stored))
+        } catch (_: Exception) {
+            // Windows ignores file deletion failures and still removes the metadata entry.
+        }
+        mutableProfiles.removeAt(index)
+        if (item.id == activeProfileId && mutableProfiles.isNotEmpty()) {
+            activeProfileId = mutableProfiles.first().id
+            settingsStore.patchActiveProfileId(activeProfileId)
+        }
+        save()
+        return true
+    }
+
+    private fun migrateDefaultConfig() {
+        val source = coreDirectory.resolve("config.json")
+        val id = newId()
+        val fileName = "$id.json"
+        val target = profilesDirectory.resolve(fileName)
+        val text = try {
+            if (Files.isRegularFile(source)) {
+                val copied = FileSupport.readText(source)
+                FileSupport.writeTextAtomically(target, copied)
+                copied
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            null
+        }
+        var item = ProfileItem(
+            id = id,
+            name = "默认配置",
+            isRemote = false,
+            fileName = fileName,
+            lastUpdated = nowText(),
+        )
+        if (text != null) item = applySummary(item, parseSummaryText(text))
+        mutableProfiles.add(item)
+        activeProfileId = item.id
+        settingsStore.patchActiveProfileId(activeProfileId)
+        save()
+    }
+
+    private fun backfillTagHints() {
+        var changed = false
+        for (index in mutableProfiles.indices) {
+            val profile = mutableProfiles[index]
+            if (profile.parsedTrafficHint.isNotEmpty() ||
+                profile.parsedExpireHint.isNotEmpty() ||
+                profile.totalBytes != null
+            ) {
+                continue
+            }
+            val path = getProfilePath(profile)
+            if (!Files.isRegularFile(path)) continue
+            mutableProfiles[index] = applySummary(profile, parseSummary(path))
+            changed = true
+        }
+        if (changed) save()
+    }
+
+    private fun nowText(): String =
+        OffsetDateTime.now(clock.withZone(ZoneId.systemDefault())).format(DateTimeFormatter.ISO_OFFSET_DATE_TIME)
+
+    private fun newId(): String = UUID.randomUUID().toString().replace("-", "")
+
+    private fun download(url: String): DownloadedProfile {
+        val request = Request.Builder().url(url).header("User-Agent", userAgent).get().build()
+        client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) throw IOException("订阅下载失败：HTTP ${response.code} ($url)")
+            val userInfo = parseSubscriptionUserInfo(response.headers("Subscription-Userinfo").firstOrNull())
+            val text = response.body?.string() ?: throw IOException("订阅响应为空：$url")
+            validateProfileText(text, url)
+            return DownloadedProfile(text, userInfo)
+        }
+    }
+
+    private data class DownloadedProfile(val text: String, val userInfo: SubscriptionUserInfo?)
+
+    companion object {
+        const val WINDOWS_USER_AGENT: String = "sing-box/1.13.7"
+
+        private val NON_NODE_TYPES = setOf("direct", "block", "dns", "selector", "urltest")
+        // Explicit Unicode classes work unchanged in both the JVM Pattern engine
+        // and Android's ICU-backed PatternNative. Do not use JVM-only inline
+        // UNICODE flags here: Android ICU rejects them while initializing the
+        // companion object. \p{Z} covers U+3000/NBSP; \p{Nd} covers fullwidth digits.
+        private const val UNICODE_SPACE = """[\s\p{Z}]"""
+        private const val UNICODE_DIGIT = """[\d\p{Nd}]"""
+        private const val UNICODE_NUMBER = """[\d\p{Nd}.]"""
+        private val REMAINING_TRAFFIC = Regex(
+            """(剩余流量|剩余)[:：]${UNICODE_SPACE}*(${UNICODE_NUMBER}+${UNICODE_SPACE}*[KMGT]B)""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val USED_TRAFFIC = Regex(
+            """(已用|已使用)[:：]${UNICODE_SPACE}*(${UNICODE_NUMBER}+${UNICODE_SPACE}*[KMGT]B)""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val EXPIRE_DATE = Regex(
+            """(套餐到期|到期|过期|Expire)[:：]?${UNICODE_SPACE}*(${UNICODE_DIGIT}{4}[-/.]${UNICODE_DIGIT}{1,2}[-/.]${UNICODE_DIGIT}{1,2})""",
+            RegexOption.IGNORE_CASE,
+        )
+
+        /** Parses the first Subscription-Userinfo header; malformed parts are ignored. */
+        @JvmStatic
+        fun parseSubscriptionUserInfo(raw: String?): SubscriptionUserInfo? {
+            if (raw.isNullOrBlank()) return null
+            var upload: Long? = null
+            var download: Long? = null
+            var total: Long? = null
+            var expire: Long? = null
+            for (part in raw.split(';').map { it.trim() }.filter { it.isNotEmpty() }) {
+                val pair = part.split('=', limit = 2).map { it.trim() }
+                if (pair.size != 2) continue
+                val number = pair[1].toLongOrNull() ?: continue
+                when (pair[0].lowercase(Locale.ROOT)) {
+                    "upload" -> upload = number
+                    "download" -> download = number
+                    "total" -> total = number
+                    "expire" -> expire = number.takeIf { it > 0 }
+                }
+            }
+            if (upload == null && download == null && total == null && expire == null) return null
+            return SubscriptionUserInfo(upload, download, total, expire)
+        }
+
+        /** Parses valid relaxed JSON, returns empty summary for missing/invalid files. */
+        @JvmStatic
+        fun parseSummary(configPath: Path): ProfileSummary = try {
+            if (!Files.isRegularFile(configPath)) ProfileSummary.EMPTY
+            else parseSummaryText(FileSupport.readText(configPath))
+        } catch (_: Exception) {
+            ProfileSummary.EMPTY
+        }
+
+        @JvmStatic
+        fun parseSummaryText(text: String): ProfileSummary {
+            val root: JsonObject = try {
+                parseJsonObject(text, "subscription", allowEmpty = true)
+            } catch (_: Exception) {
+                return ProfileSummary.EMPTY
+            }
+            val outbounds = root["outbounds"] as? JsonArray ?: return ProfileSummary.EMPTY
+            var nodeCount = 0
+            var traffic: String? = null
+            var expire: String? = null
+            for (node in outbounds.filterIsInstance<JsonObject>()) {
+                val type = (node["type"] as? JsonPrimitive)?.contentOrNull ?: ""
+                if (type.lowercase(Locale.ROOT) !in NON_NODE_TYPES) nodeCount++
+                val tag = (node["tag"] as? JsonPrimitive)?.contentOrNull ?: ""
+                if (tag.isEmpty()) continue
+                if (traffic == null) {
+                    val remaining = REMAINING_TRAFFIC.find(tag)
+                    if (remaining != null) {
+                        traffic = "剩余 ${remaining.groupValues[2].trim()}"
+                    } else {
+                        val used = USED_TRAFFIC.find(tag)
+                        if (used != null) traffic = "已用 ${used.groupValues[2].trim()}"
+                    }
+                }
+                if (expire == null) {
+                    val date = EXPIRE_DATE.find(tag)
+                    if (date != null) expire = date.groupValues[2].replace('/', '-').replace('.', '-')
+                }
+            }
+            return ProfileSummary(nodeCount, traffic ?: "", expire ?: "")
+        }
+
+        private fun validateProfileText(text: String, source: String) {
+            if (text.isBlank()) throw IOException("内容为空：$source")
+            try {
+                parseJsonObject(text, source)
+            } catch (error: ConfigSyntaxException) {
+                throw IOException("不是合法的 JSON 对象（$source）：${error.message}", error)
+            }
+        }
+
+        private fun applyUserInfo(item: ProfileItem, info: SubscriptionUserInfo?): ProfileItem {
+            if (info == null) return item
+            return item.copy(
+                uploadBytes = info.uploadBytes ?: item.uploadBytes,
+                downloadBytes = info.downloadBytes ?: item.downloadBytes,
+                totalBytes = info.totalBytes ?: item.totalBytes,
+                expireTimestamp = info.expireTimestamp ?: item.expireTimestamp,
+            )
+        }
+
+        private fun applySummary(item: ProfileItem, summary: ProfileSummary): ProfileItem = item.copy(
+            nodeCount = summary.nodeCount,
+            parsedTrafficHint = summary.trafficHint,
+            parsedExpireHint = summary.expireHint,
+        )
+    }
+}

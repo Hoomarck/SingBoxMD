@@ -164,6 +164,32 @@ class SharedHashConsistencyTest {
     }
 
     @Test
+    fun compute_excludesAndroidLocalWebDavCredentials_butStillHashesOtherAndroidSettings() {
+        val root = temporaryFolder.newFolder("vector-android-webdav").toPath()
+        write(
+            root,
+            "android_settings.json",
+            """{"dynamicColor":true,"tunMtu":1400,"webDavUrl":"","webDavUsername":"","webDavPassword":""}""",
+        )
+        val baseline = SharedHash.compute(root)
+
+        write(
+            root,
+            "android_settings.json",
+            """{"dynamicColor":true,"tunMtu":1400,"webDavUrl":"https://dav.example.test/root","webDavUsername":"alice","webDavPassword":"must-not-enter-hash"}""",
+        )
+        assertEquals(baseline, SharedHash.compute(root))
+
+        write(
+            root,
+            "android_settings.json",
+            """{"dynamicColor":true,"tunMtu":1500,"webDavUrl":"https://dav.example.test/root","webDavUsername":"alice","webDavPassword":"must-not-enter-hash"}""",
+        )
+        assertNotEquals(baseline, SharedHash.compute(root))
+        assertEquals(14, SharedHash.SHARED_SETTING_KEYS.size)
+    }
+
+    @Test
     fun emptyDirectory_hashesEmptyInput() {
         val root = temporaryFolder.newFolder("empty").toPath()
         assertEquals(

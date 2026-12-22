@@ -20,7 +20,7 @@ class RuntimeConfigBuilderTest {
     @Test
     fun invalidPreMixin_andMissingPostMixin_areSkippedWithNotes_andComposeDoesNotWrite() {
         val filesDir = temporaryFolder.newFolder("resilient").toPath()
-        Files.writeString(filesDir.resolve("mixin_pre.json"), "{ broken", StandardCharsets.UTF_8)
+        writeUtf8(filesDir.resolve("mixin_pre.json"), "{ broken")
         val builder = RuntimeConfigBuilder()
         val result = builder.compose(
             """{"outbounds":[{"type":"direct","tag":"direct"}]}""",
@@ -49,9 +49,9 @@ class RuntimeConfigBuilderTest {
         val profileText = "{\"outbounds\":[{\"type\":\"direct\",\"tag\":\"direct\"}]}\n"
         val preText = "{ // pre mixin\n  \"log\": { \"level\": \"debug\" }\n}\n"
         val postText = "{\"log\":{\"output\":\"post.log\"}}\n"
-        Files.writeString(profilePath, profileText, StandardCharsets.UTF_8)
-        Files.writeString(prePath, preText, StandardCharsets.UTF_8)
-        Files.writeString(postPath, postText, StandardCharsets.UTF_8)
+        writeUtf8(profilePath, profileText)
+        writeUtf8(prePath, preText)
+        writeUtf8(postPath, postText)
 
         val options = RuntimeConfigOptions(
             filesDir = filesDir,
@@ -67,10 +67,10 @@ class RuntimeConfigBuilderTest {
         assertEquals("post.log", log.getValue("output").jsonPrimitive.content)
         assertEquals(filesDir.resolve("running_config.json").toAbsolutePath().normalize(), result.path)
         assertTrue(Files.isRegularFile(result.path))
-        assertEquals(result.json, Files.readString(result.path, StandardCharsets.UTF_8))
-        assertEquals(profileText, Files.readString(profilePath, StandardCharsets.UTF_8))
-        assertEquals(preText, Files.readString(prePath, StandardCharsets.UTF_8))
-        assertEquals(postText, Files.readString(postPath, StandardCharsets.UTF_8))
+        assertEquals(result.json, readUtf8(result.path))
+        assertEquals(profileText, readUtf8(profilePath))
+        assertEquals(preText, readUtf8(prePath))
+        assertEquals(postText, readUtf8(postPath))
         assertFalse(Files.exists(result.path.resolveSibling("running_config.json.tmp")))
     }
 
@@ -80,6 +80,7 @@ class RuntimeConfigBuilderTest {
         assertThrows(ConfigSyntaxException::class.java) { builder.parseConfig("[]") }
         assertThrows(ConfigSyntaxException::class.java) { builder.parseConfig("{ broken") }
         assertEquals(KernelVersion(1, 15, 0), KernelVersion.parse("sing-box version 1.15.0-beta.4"))
+        assertEquals(KernelVersion(1, 15, 0), KernelVersion.parse("sing-box version １.１５.０"))
         assertThrows(IllegalArgumentException::class.java) { KernelVersion.parse("unknown") }
     }
 }

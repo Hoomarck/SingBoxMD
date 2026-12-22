@@ -5,6 +5,27 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
+// Default release ABI is arm64-v8a. A universal libbox.aar (built by the
+// workflow) carries all upstream ABIs and is packaged without an ABI filter.
+val requestedAbiVariant = providers.gradleProperty("singboxmd.abiVariant").orElse("arm64-v8a").get()
+require(requestedAbiVariant == "arm64-v8a" || requestedAbiVariant == "universal") {
+    "Unsupported singboxmd.abiVariant=$requestedAbiVariant (expected arm64-v8a or universal)"
+}
+val requestedVersionName = providers.gradleProperty("singboxmd.versionName")
+    .orElse("1.0.0")
+    .get()
+    .trim()
+    .removePrefix("v")
+require(requestedVersionName.matches(Regex("^[0-9]+\\.[0-9]+\\.[0-9]+([-.][0-9A-Za-z.-]+)?$"))) {
+    "Unsupported singboxmd.versionName=$requestedVersionName (expected semantic version, without a leading v)"
+}
+val requestedVersionCode = providers.gradleProperty("singboxmd.versionCode")
+    .orElse("10000")
+    .get()
+    .toIntOrNull() ?: error("singboxmd.versionCode must be a positive integer")
+require(requestedVersionCode > 0) { "singboxmd.versionCode must be positive" }
+val libboxAar = layout.projectDirectory.file("libs/libbox.aar")
+
 android {
     namespace = "io.github.hoomarck.singboxmd"
     compileSdk = 36
@@ -13,8 +34,13 @@ android {
         applicationId = "io.github.hoomarck.singboxmd"
         minSdk = 29
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0-phase1"
+        versionCode = requestedVersionCode
+        versionName = requestedVersionName
+        if (requestedAbiVariant == "arm64-v8a") {
+            ndk {
+                abiFilters += "arm64-v8a"
+            }
+        }
     }
 
     buildTypes {
@@ -50,7 +76,12 @@ kotlin {
 }
 
 dependencies {
+    implementation(project(":core-config"))
+    implementation(project(":core-sync"))
+    implementation(files(libboxAar))
+
     // Compose BOM (UI 1.11.0) + explicitly pinned Material3 1.5.0-alpha18 (MD3E APIs).
+    // Only the main-process UI references these dependencies; :bg stays UI-free.
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.compose.material3)
     implementation(libs.androidx.compose.ui)

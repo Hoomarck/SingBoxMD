@@ -39,6 +39,13 @@ object SharedHash {
         "profiles.json",
     )
 
+    /** Android-local WebDAV secrets must never influence the cross-device hash. */
+    private val ANDROID_LOCAL_WEBDAV_KEYS: Set<String> = setOf(
+        "webDavUrl",
+        "webDavUsername",
+        "webDavPassword",
+    )
+
     private val NEWLINE = byteArrayOf(0x0A)
     private val UTF8 = StandardCharsets.UTF_8
 
@@ -93,7 +100,7 @@ object SharedHash {
         val settingsPath = rootDirectory.resolve("app_settings.json")
         if (Files.isRegularFile(settingsPath)) {
             val canonical = try {
-                val raw = Files.readString(settingsPath, UTF8)
+                val raw = JvmFileCompat.readText(settingsPath, UTF8)
                 val root = parseJsonObject(raw, settingsPath.toString()).toJValue() as JObject
                 canonicalizeSharedSettings(root)
             } catch (_: Exception) {
@@ -107,7 +114,13 @@ object SharedHash {
         for (fileName in SHARED_HASH_ROOT_FILES) {
             val path = rootDirectory.resolve(fileName)
             if (Files.isRegularFile(path)) {
-                entries.add(fileName to Files.readAllBytes(path))
+                val raw = JvmFileCompat.readBytes(path)
+                val bytes = if (fileName == "android_settings.json") {
+                    stripAndroidWebDavCredentials(raw) ?: raw
+                } else {
+                    raw
+                }
+                entries.add(fileName to bytes)
             }
         }
 
@@ -119,7 +132,7 @@ object SharedHash {
                 }
             }
             for (path in profileFiles) {
-                entries.add("profiles/${path.fileName}" to Files.readAllBytes(path))
+                entries.add("profiles/${path.fileName}" to JvmFileCompat.readBytes(path))
             }
         }
 
@@ -174,5 +187,13 @@ object SharedHash {
             output[index * 2 + 1] = alphabet[value and 0x0F]
         }
         return String(output)
+    }
+
+    private fun stripAndroidWebDavCredentials(raw: ByteArray): ByteArray? {
+        val root = runCatching { parseJsonObject(raw.toString(UTF8), "android_settings.json") }.getOrNull()
+            ?: return null
+        if (ANDROID_LOCAL_WEBDAV_KEYS.none { it in root }) return null
+        val filtered = JsonObject(root.filterKeys { it !in ANDROID_LOCAL_WEBDAV_KEYS })
+        return filtered.toString().toByteArray(UTF8)
     }
 }

@@ -7,9 +7,10 @@ import java.util.Locale
 /**
  * Android-specific runtime profile rules layered on the shared Windows pipeline.
  *
- * TUN never emits stack/interface_name, mixed is opt-in, clash_api keeps only
- * default_mode semantics without injecting external_controller, cache.db is
- * absolute, and managed rule sets transparently prefer an active .srs file.
+ * TUN emits the configured stack only for sing-box < 1.15, never emits
+ * interface_name, mixed is opt-in, clash_api keeps only default_mode semantics
+ * without injecting external_controller, cache.db is absolute, and managed rule
+ * sets transparently prefer an active .srs file.
  */
 internal object AndroidConfigProfile {
     const val TUN_TAG: String = "tun-in"
@@ -35,35 +36,28 @@ internal object AndroidConfigProfile {
     }
 
     internal fun applyTun(root: JObject, options: RuntimeConfigOptions, notes: MutableList<String>) {
-        if (options.tunEnabled) {
-            val inbounds = root.getOrCreateArray("inbounds")
-            val removedTags = mutableListOf<String>()
-            var firstIndex = -1
-            for (index in inbounds.items.indices.reversed()) {
-                val node = inbounds.items[index]
-                if (node !is JObject || !node.stringAt("type").equals("tun", ignoreCase = true)) continue
-                removedTags.add(node.stringAt("tag")?.takeIf { it.isNotEmpty() } ?: "")
-                inbounds.items.removeAt(index)
-                firstIndex = index
-            }
-            val insertAt = if (firstIndex < 0) inbounds.items.size else firstIndex
-            inbounds.items.add(insertAt, createTunInbound(options))
-            rewriteTunTagReferences(root, removedTags, notes)
-            notes.add(
-                if (removedTags.isNotEmpty()) "已用设置页参数替换现有 TUN 入站（移除 ${removedTags.size} 个）"
-                else "已注入 TUN 入站（$TUN_TAG）",
-            )
-        } else {
-            val inbounds = root.arrayAt("inbounds") ?: return
-            var removed = 0
-            for (index in inbounds.items.indices.reversed()) {
-                val node = inbounds.items[index]
-                if (node is JObject && node.stringAt("type").equals("tun", ignoreCase = true)) {
-                    inbounds.items.removeAt(index)
-                    removed++
-                }
-            }
-            if (removed > 0) notes.add("TUN 已关闭，移除 $removed 个 tun 入站")
+        // Android has no functional non-TUN runtime mode: the VPN service and
+        // activity IPC only work when sing-box opens a tun-in inbound. Ignore
+        // the Windows-side IsTunEnabled flag and always own the inbound here.
+        val inbounds = root.getOrCreateArray("inbounds")
+        val removedTags = mutableListOf<String>()
+        var firstIndex = -1
+        for (index in inbounds.items.indices.reversed()) {
+            val node = inbounds.items[index]
+            if (node !is JObject || !node.stringAt("type").equals("tun", ignoreCase = true)) continue
+            removedTags.add(node.stringAt("tag")?.takeIf { it.isNotEmpty() } ?: "")
+            inbounds.items.removeAt(index)
+            firstIndex = index
+        }
+        val insertAt = if (firstIndex < 0) inbounds.items.size else firstIndex
+        inbounds.items.add(insertAt, createTunInbound(options))
+        rewriteTunTagReferences(root, removedTags, notes)
+        notes.add(
+            if (removedTags.isNotEmpty()) "已用设置页参数替换现有 TUN 入站（移除 ${removedTags.size} 个）"
+            else "已注入 TUN 入站（$TUN_TAG）",
+        )
+        if (!options.tunEnabled || !options.tun.autoRoute) {
+            notes.add("Android 运行时强制启用 TUN 与 auto_route=true")
         }
     }
 
@@ -77,9 +71,17 @@ internal object AndroidConfigProfile {
             this["tag"] = JString(TUN_TAG)
             this["address"] = address
             this["mtu"] = JNumber(mtu.toString())
-            this["auto_route"] = JBool(options.tun.autoRoute)
+            // Android VpnService must install routes; never honor a false
+            // auto_route from a Windows profile or a stale local toggle.
+            this["auto_route"] = JBool(true)
             this["strict_route"] = JBool(options.tun.strictRoute)
-            // No stack and no interface_name: VpnService supplies the descriptor.
+            // sing-box 1.15+ deprecated `stack`; older kernels still need the
+            // selected stack (gVisor by default on Android). VpnService supplies
+            // the descriptor, so interface_name is never emitted.
+            val stack = options.tun.stack
+            if (options.kernelVersion < KernelVersion(1, 15, 0) && stack.isNotBlank()) {
+                this["stack"] = JString(stack)
+            }
         }
     }
 
@@ -295,30 +297,48 @@ internal object AndroidConfigProfile {
         }
     }
 
-    internal fun ensureMixedInbound(root: JObject, enabled: Boolean, notes: MutableList<String>): Int? {
+    internal fun ensureMixedInbound(
+        root: JObject,
+        enabled: Boolean,
+        requestedPort: Int? = null,
+        notes: MutableList<String>,
+    ): Int? {
         if (!enabled) return null
+        val port = if (requestedPort != null && requestedPort in 1024..65535) requestedPort else DEFAULT_MIXED_PORT
         val inbounds = root.getOrCreateArray("inbounds")
         for (node in inbounds.items) {
             if (node !is JObject) continue
             val type = node.stringAt("type")?.lowercase(Locale.ROOT)
             if (type != "mixed" && type != "http") continue
-            val port = node.intAt("listen_port")
-            if (port != null && port > 0) return port
+            if (requestedPort == null) {
+                val existing = node.intAt("listen_port")
+                if (existing != null && existing in 1..65535) return existing
+                continue
+            }
+            val changed = node.intAt("listen_port") != port || node.stringAt("listen") != "127.0.0.1"
+            if (changed) {
+                node["listen"] = JString("127.0.0.1")
+                node["listen_port"] = JNumber(port.toString())
+                notes.add("本地混合代理入站已设为 127.0.0.1:$port")
+            }
+            return port
         }
         inbounds.items.add(JObject().apply {
             this["type"] = JString("mixed")
             this["tag"] = JString("mixed-in")
             this["listen"] = JString("127.0.0.1")
-            this["listen_port"] = JNumber(DEFAULT_MIXED_PORT.toString())
+            this["listen_port"] = JNumber(port.toString())
         })
-        notes.add("配置中没有 mixed/http 入站，已注入 127.0.0.1:$DEFAULT_MIXED_PORT")
-        return DEFAULT_MIXED_PORT
+        notes.add("配置中没有 mixed/http 入站，已注入 127.0.0.1:$port")
+        return port
     }
 
     /**
-     * Maps local ../rulesets/<name>.json references to Android filesDir/rulesets.
-     * Only managed geosite_/geoip_ names with an already-active .srs become
-     * binary. Custom JSON, JSON fallback and unapplied .pending files never do.
+     * Maps local rule-set references to Android filesDir/rulesets. Missing
+     * Windows-style ../rulesets/<name> references are still relocated so libbox
+     * never resolves them against the parent of filesDir. Only managed
+     * geosite_/geoip_ names with an already-active .srs become binary. Custom
+     * JSON, JSON fallback and unapplied .pending files never do.
      */
     internal fun applyRuleSetPaths(root: JObject, options: RuntimeConfigOptions, notes: MutableList<String>): Int {
         val ruleSets = root.objectAt("route")?.arrayAt("rule_set") ?: return 0
@@ -332,6 +352,7 @@ internal object AndroidConfigProfile {
             val fileName = normalizedRaw.substringAfterLast('/')
             if (fileName.isEmpty()) continue
             val lower = fileName.lowercase(Locale.ROOT)
+            val siblingRulesetReference = isWindowsRulesetRelativePath(normalizedRaw)
             var resolved: Path? = null
             var binary = false
             when {
@@ -345,12 +366,14 @@ internal object AndroidConfigProfile {
                         binary = true
                     } else if (Files.isRegularFile(activeJson)) {
                         resolved = activeJson
+                    } else if (siblingRulesetReference) {
+                        resolved = activeJson
                     }
                 }
 
                 lower.endsWith(".srs") -> {
                     val activeSrs = activeDirectory.resolve(fileName)
-                    if (Files.isRegularFile(activeSrs)) resolved = activeSrs
+                    if (Files.isRegularFile(activeSrs) || siblingRulesetReference) resolved = activeSrs
                 }
             }
             val target = resolved ?: continue
@@ -365,4 +388,8 @@ internal object AndroidConfigProfile {
         if (changed > 0) notes.add("已将 $changed 个 rule_set 路径映射到 Android filesDir/rulesets")
         return changed
     }
+
+    /** Matches the Windows relative form ../rulesets/<name>, also after backslash normalization. */
+    private fun isWindowsRulesetRelativePath(normalizedPath: String): Boolean =
+        normalizedPath.trimStart('/').startsWith("../rulesets/", ignoreCase = true)
 }

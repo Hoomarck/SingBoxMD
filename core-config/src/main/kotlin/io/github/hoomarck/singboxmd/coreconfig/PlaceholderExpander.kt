@@ -22,11 +22,11 @@ object PlaceholderExpander {
     private fun codeWord(codes: String): String = """(?<!$DOTNET_WORD_CHAR)(?:$codes)(?!$DOTNET_WORD_CHAR)"""
 
     private val REGION_PATTERNS = mapOf(
-        "hk" to Regex("""香港|Hong\s*Kong|${codeWord("HK|HKG")}""", RegexOption.IGNORE_CASE),
+        "hk" to Regex("""香港|Hong[\s\p{Z}]*Kong|${codeWord("HK|HKG")}""", RegexOption.IGNORE_CASE),
         "jp" to Regex("""日本|东京|大阪|Tokyo|Osaka|${codeWord("JP|JPN")}""", RegexOption.IGNORE_CASE),
         "sg" to Regex("""新加坡|狮城|Singapore|${codeWord("SG|SGP")}""", RegexOption.IGNORE_CASE),
         "us" to Regex(
-            """美国|洛杉矶|凤凰城|堪萨斯|西雅图|圣何塞|达拉斯|纽约|Los\s*Angeles|Phoenix|Kansas|${codeWord("US|USA")}""",
+            """美国|洛杉矶|凤凰城|堪萨斯|西雅图|圣何塞|达拉斯|纽约|Los[\s\p{Z}]*Angeles|Phoenix|Kansas|${codeWord("US|USA")}""",
             RegexOption.IGNORE_CASE,
         ),
         "kr" to Regex("""韩国|首尔|Korea|${codeWord("KR|KOR")}""", RegexOption.IGNORE_CASE),

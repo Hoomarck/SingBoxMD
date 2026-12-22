@@ -1,0 +1,1267 @@
+package io.github.hoomarck.singboxmd.ui
+
+import android.app.Application
+import android.content.ContentResolver
+import android.content.Context
+import android.content.pm.ApplicationInfo
+import android.net.Uri
+import android.provider.OpenableColumns
+import io.github.hoomarck.singboxmd.R
+import io.github.hoomarck.singboxmd.coreconfig.ProfileItem
+import io.github.hoomarck.singboxmd.coreconfig.SyncState
+import io.github.hoomarck.singboxmd.coreconfig.parseJsonObject
+import io.github.hoomarck.singboxmd.coresync.AndroidSettings
+import io.github.hoomarck.singboxmd.coresync.AndroidSettingsStore
+import io.github.hoomarck.singboxmd.coresync.AppSettingsAstStore
+import io.github.hoomarck.singboxmd.coresync.AutoBackupStatus
+import io.github.hoomarck.singboxmd.coresync.BackupRestoreManager
+import io.github.hoomarck.singboxmd.coresync.PerAppProxyMode
+import io.github.hoomarck.singboxmd.coresync.ProfileManager
+import io.github.hoomarck.singboxmd.coresync.RuleSetAcquireResult
+import io.github.hoomarck.singboxmd.coresync.RuleSetFileInfo
+import io.github.hoomarck.singboxmd.coresync.RuleSetManager
+import io.github.hoomarck.singboxmd.coresync.RuleSetOutcome
+import io.github.hoomarck.singboxmd.coresync.RuleSetStatus
+import io.github.hoomarck.singboxmd.coresync.TunStackMode
+import io.github.hoomarck.singboxmd.coresync.WebDavEndpoint
+import io.github.hoomarck.singboxmd.ipc.CoreConnectionState
+import io.github.hoomarck.singboxmd.ipc.CoreProcessMarker
+import io.github.hoomarck.singboxmd.ipc.LibboxClient
+import io.github.hoomarck.singboxmd.ipc.normalizeClashMode
+import io.github.hoomarck.singboxmd.ipc.persistedClashMode
+import io.github.hoomarck.singboxmd.ui.components.AppIconCache
+import io.github.hoomarck.singboxmd.ui.theme.ThemePolicy
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.StandardCopyOption
+import java.util.Locale
+import java.util.UUID
+
+/**
+ * Activity-scoped coordinator between Compose and the persistent Phase 2-4
+ * layers. All blocking file/network/native work runs on Dispatchers.IO. The
+ * service process never references this class or anything under ui/.
+ */
+class AppController internal constructor(
+    private val appContext: Context?,
+    private val coreDirectory: Path,
+    private val astStore: AppSettingsAstStore = AppSettingsAstStore(coreDirectory),
+    private val androidStore: AndroidSettingsStore = AndroidSettingsStore(coreDirectory),
+    private val marker: CoreProcessMarker = CoreProcessMarker(coreDirectory),
+    val client: LibboxClient,
+    private val runBackgroundInit: Boolean = true,
+) : AutoCloseable {
+    /** Android-facing constructor used by MainActivity. */
+    constructor(application: Application) : this(
+        appContext = application.applicationContext,
+        coreDirectory = application.applicationContext.filesDir.toPath(),
+        client = LibboxClient(application.applicationContext),
+    )
+
+    private val context: Context
+        get() = checkNotNull(appContext) { "Android context is unavailable for this controller instance" }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    val coreDirectoryPath: Path get() = coreDirectory
+
+    private val profileMutex = Mutex()
+    private val settingsMutex = Mutex()
+    private val ruleMutex = Mutex()
+    private val backupMutex = Mutex()
+    private val lifecycleLock = Any()
+    @Volatile
+    private var foreground: Boolean = false
+
+    private val _shared = MutableStateFlow(
+        runCatching { parseSharedUiSettings(astStore.readSharedSettings()) }
+            .getOrDefault(SharedUiSettings()),
+    )
+    val shared = _shared.asStateFlow()
+
+    private val _android = MutableStateFlow(
+        runCatching { androidStore.load(persistDefault = false) }.getOrDefault(AndroidSettings()),
+    )
+    val android = _android.asStateFlow()
+
+    private val _profiles = MutableStateFlow<List<ProfileItem>>(emptyList())
+    val profiles = _profiles.asStateFlow()
+
+    private val _activeProfileId = MutableStateFlow("")
+    val activeProfileId = _activeProfileId.asStateFlow()
+
+    private val _profileBusy = MutableStateFlow(false)
+    val profileBusy = _profileBusy.asStateFlow()
+
+    private val _updatingProfileId = MutableStateFlow<String?>(null)
+    val updatingProfileId = _updatingProfileId.asStateFlow()
+
+    private val _rules = MutableStateFlow<List<RuleSetFileInfo>>(emptyList())
+    val ruleSets = _rules.asStateFlow()
+
+    private val _pendingRuleCount = MutableStateFlow(0)
+    val pendingRuleCount = _pendingRuleCount.asStateFlow()
+
+    private val _ruleBusy = MutableStateFlow(false)
+    val ruleBusy = _ruleBusy.asStateFlow()
+
+    private val _syncState = MutableStateFlow<SyncState?>(null)
+    val syncState = _syncState.asStateFlow()
+
+    private val _backupBusy = MutableStateFlow(false)
+    val backupBusy = _backupBusy.asStateFlow()
+
+    private val _backupConflict = MutableStateFlow<BackupConflictUi?>(null)
+    val backupConflict = _backupConflict.asStateFlow()
+
+    private val _reloadNeeded = MutableStateFlow(false)
+    val reloadNeeded = _reloadNeeded.asStateFlow()
+
+    private val _outboundOrder = MutableStateFlow<List<String>>(emptyList())
+    val outboundOrder = _outboundOrder.asStateFlow()
+
+    private val _testingGroups = MutableStateFlow<Set<String>>(emptySet())
+    val testingGroups = _testingGroups.asStateFlow()
+
+    private val _installedApps = MutableStateFlow<List<InstalledApp>>(emptyList())
+    val installedApps = _installedApps.asStateFlow()
+
+    private val _appsLoading = MutableStateFlow(false)
+    val appsLoading = _appsLoading.asStateFlow()
+
+    private val _nativeVersion = MutableStateFlow("")
+    val nativeVersion = _nativeVersion.asStateFlow()
+
+    private val _notices = MutableSharedFlow<UiNotice>(extraBufferCapacity = 32)
+    val notices = _notices.asSharedFlow()
+
+    private val _coreRequested = MutableStateFlow(false)
+    @Volatile
+    private var stopRequested: Boolean = false
+    private val _markerRunning = MutableStateFlow(runCatching { marker.isRunning() }.getOrDefault(false))
+    private val _running = MutableStateFlow(runCatching { marker.isRunning() }.getOrDefault(false))
+    val running = _running.asStateFlow()
+
+    init {
+        if (runBackgroundInit) {
+            // Observe the command channel to clear optimistic start state, and keep
+            // the service marker warm so notification-initiated starts are noticed.
+            scope.launch {
+                client.connection.collectLatest { state ->
+                    if (state == CoreConnectionState.CONNECTED) {
+                        _coreRequested.value = false
+                        loadRuntimeOrder()
+                    }
+                    val marked = runCatching { marker.isRunning() }.getOrDefault(false)
+                    if (state == CoreConnectionState.DISCONNECTED && !marked && hasActiveVpnState()) {
+                        abandonVpnSession()
+                    } else {
+                        recomputeRunning()
+                    }
+                }
+            }
+            scope.launch {
+                while (isActive) {
+                    if (foreground) pollVpnStateOnce()
+                    delay(1_000L)
+                }
+            }
+            refreshProfiles()
+            refreshSyncState()
+            loadInstalledApps()
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Notifications / lifecycle / core state
+    // ------------------------------------------------------------------
+
+    private fun emit(notice: UiNotice) {
+        _notices.tryEmit(notice)
+    }
+
+    fun notify(messageRes: Int, detail: String? = null) {
+        emit(UiNotice(messageRes, detail = detail))
+    }
+
+    @Synchronized
+    private fun recomputeRunning() {
+        val state = client.connection.value
+        _running.value = (!stopRequested && _markerRunning.value) ||
+            state == CoreConnectionState.CONNECTED ||
+            (_coreRequested.value && state != CoreConnectionState.DISCONNECTED)
+    }
+
+    private fun hasActiveVpnState(): Boolean =
+        _markerRunning.value ||
+            _running.value ||
+            _coreRequested.value ||
+            client.connection.value != CoreConnectionState.DISCONNECTED
+
+    /**
+     * One instance of the foreground 1-second liveness loop. It only performs
+     * the read-only marker.isRunning() check. Never probe VPN consent here:
+     * on Android that check is not read-only and can revoke another VPN app.
+     */
+    internal fun pollVpnStateOnce() {
+        if (!foreground) return
+        val marked = runCatching { marker.isRunning() }.getOrDefault(false)
+        if (stopRequested) {
+            // A STOP intent is queued behind the service's native worker.
+            // Ignore the old marker until the service really clears it.
+            if (!marked) {
+                stopRequested = false
+                _markerRunning.value = false
+                recomputeRunning()
+            }
+            return
+        }
+        if (marked != _markerRunning.value) {
+            val wasRunning = _markerRunning.value
+            _markerRunning.value = marked
+            if (wasRunning && !marked) {
+                // The marker was live on the previous tick. If the VPN goes away
+                // outside our explicit stop flow, drop the IPC session as well.
+                abandonVpnSession()
+            } else {
+                recomputeRunning()
+            }
+        }
+    }
+
+    @Synchronized
+    private fun abandonVpnSession() {
+        client.disconnect()
+        _coreRequested.value = false
+        _markerRunning.value = false
+        _reloadNeeded.value = false
+        recomputeRunning()
+    }
+
+    /** Call from Activity.onStart. Only opens IPC when the service is actually active. */
+    fun onForeground() {
+        synchronized(lifecycleLock) {
+            foreground = true
+            // Detect a revoke that happened while backgrounded before opening IPC.
+            val marked = runCatching { marker.isRunning() }.getOrDefault(false)
+            if (!marked && hasActiveVpnState()) {
+                abandonVpnSession()
+            } else if (!stopRequested) {
+                _markerRunning.value = marked
+                recomputeRunning()
+            }
+        }
+        scope.launch {
+            reloadSettingsFromDisk()
+            synchronized(lifecycleLock) {
+                if (!foreground) return@synchronized
+                val marked = runCatching { marker.isRunning() }.getOrDefault(false)
+                if (!marked && hasActiveVpnState()) {
+                    abandonVpnSession()
+                    return@synchronized
+                }
+                if (stopRequested) {
+                    if (!marked) {
+                        stopRequested = false
+                        _markerRunning.value = false
+                    }
+                } else {
+                    _markerRunning.value = marked
+                }
+                if ((!stopRequested && marked) || _coreRequested.value) client.connect()
+                recomputeRunning()
+            }
+        }
+        refreshProfiles()
+        refreshRuleSets()
+        refreshSyncState()
+    }
+
+    /** Call from Activity.onStop. The VPN keeps running in :bg; only the UI IPC closes. */
+    fun onBackground() {
+        synchronized(lifecycleLock) {
+            foreground = false
+            client.disconnect()
+        }
+    }
+
+    /**
+     * Called only after Android VPN consent and notification permission flow.
+     * Returns false if the runtime still reports that consent is missing.
+     */
+    fun startCore(): Boolean {
+        stopRequested = false
+        _coreRequested.value = true
+        recomputeRunning()
+        // A new explicit start must not inherit an old :bg failure.
+        runCatching { marker.clearFailure() }
+        val started = client.startCore()
+        if (!started) {
+            _coreRequested.value = false
+            recomputeRunning()
+            if (client.lastError.value == LibboxClient.VPN_PERMISSION_REQUIRED) {
+                emit(UiNotice(R.string.notice_vpn_denied))
+            } else {
+                emit(UiNotice(R.string.notice_core_start_failed, detail = client.lastError.value))
+            }
+            return false
+        }
+        scope.launch {
+            repeat(32) {
+                delay(500L)
+                if (stopRequested) return@launch
+                if (!stopRequested && runCatching { marker.isRunning() }.getOrDefault(false)) {
+                    _markerRunning.value = true
+                    recomputeRunning()
+                    loadRuntimeOrder()
+                    return@launch
+                }
+                val failure = runCatching { marker.readFailure() }.getOrNull()
+                if (!failure.isNullOrBlank()) {
+                    _coreRequested.value = false
+                    if (!runCatching { marker.isRunning() }.getOrDefault(false)) _markerRunning.value = false
+                    recomputeRunning()
+                    client.disconnect()
+                    client.reportExternalError(failure)
+                    emit(UiNotice(R.string.notice_core_start_failed, detail = failure))
+                    return@launch
+                }
+            }
+            if (client.connection.value != CoreConnectionState.CONNECTED) {
+                _coreRequested.value = false
+                if (!runCatching { marker.isRunning() }.getOrDefault(false)) _markerRunning.value = false
+                recomputeRunning()
+                emit(UiNotice(R.string.notice_core_start_timeout, detail = client.lastError.value))
+            }
+        }
+        return true
+    }
+
+    fun stopCore() {
+        _coreRequested.value = false
+        stopRequested = true
+        _reloadNeeded.value = false
+        client.stopCore()
+        recomputeRunning()
+        emit(UiNotice(R.string.notice_core_stop_requested))
+    }
+
+    fun reloadCore() {
+        if (!_running.value) {
+            emit(UiNotice(R.string.notice_core_not_running))
+            return
+        }
+        client.reloadCore()
+        _reloadNeeded.value = false
+        scope.launch {
+            delay(800L)
+            loadRuntimeOrder()
+        }
+        emit(UiNotice(R.string.notice_reload_requested))
+    }
+
+    private fun loadRuntimeOrder() {
+        try {
+            val file = coreDirectory.resolve("running_config.json")
+            if (!Files.isRegularFile(file)) return
+            val root = parseJsonObject(
+                Files.readAllBytes(file).toString(StandardCharsets.UTF_8),
+                "running_config.json",
+            )
+            val outbounds = root["outbounds"] as? JsonArray ?: return
+            _outboundOrder.value = outbounds.mapNotNull { item ->
+                ((item as? JsonObject)?.get("tag") as? JsonPrimitive)?.takeIf { it.isString }?.content
+            }
+        } catch (_: Exception) {
+            // Panel ordering remains valid even if this advisory order cannot be read.
+        }
+    }
+
+    private fun reloadSettingsFromDisk() {
+        runCatching { parseSharedUiSettings(astStore.readSharedSettings()) }.onSuccess { _shared.value = it }
+        runCatching { androidStore.load(persistDefault = false) }.onSuccess { _android.value = it }
+    }
+
+    private fun loadNativeVersion() {
+        scope.launch {
+            val version = runCatching { client.nativeVersion() }.getOrNull()
+            _nativeVersion.value = version?.takeIf { it.isNotBlank() } ?: "!"
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Shared settings (AST-safe patches) and Android settings
+    // ------------------------------------------------------------------
+
+    private fun persistSharedPatchLocked(patch: Map<String, JsonPrimitive>): SharedUiSettings {
+        val merged = astStore.patchSharedSettings(JsonObject(patch))
+        val parsed = parseSharedUiSettings(merged)
+        _shared.value = parsed
+        return parsed
+    }
+
+    private fun launchSharedPatch(
+        patch: Map<String, JsonPrimitive>,
+        requiresReload: Boolean = false,
+        afterSave: ((SharedUiSettings) -> Unit)? = null,
+    ) {
+        scope.launch {
+            settingsMutex.withLock {
+                try {
+                    val updated = persistSharedPatchLocked(patch)
+                    if (requiresReload && _running.value) _reloadNeeded.value = true
+                    afterSave?.invoke(updated)
+                } catch (error: Exception) {
+                    emit(UiNotice(R.string.notice_settings_save_failed, detail = error.message))
+                }
+            }
+        }
+    }
+
+    fun setLanguage(mode: String) {
+        val normalized = AppLocales.normalize(mode)
+        launchSharedPatch(
+            mapOf("Language" to JsonPrimitive(normalized)),
+            afterSave = {
+                scope.launch {
+                    withContext(Dispatchers.Main.immediate) {
+                        runCatching { AppLocales.apply(normalized) }
+                            .onFailure { emit(UiNotice(R.string.notice_settings_save_failed, detail = it.message)) }
+                    }
+                }
+            },
+        )
+    }
+
+    fun setAppTheme(mode: String) {
+        val normalized = ThemePolicy.normalizeMode(mode)
+        _android.value = _android.value.copy(themeMode = normalized)
+        persistAndroid(requiresReload = false)
+    }
+
+    fun setEnableIpv6(enabled: Boolean) {
+        _shared.value = _shared.value.copy(enableIpv6 = enabled)
+        launchSharedPatch(mapOf("EnableIpv6" to JsonPrimitive(enabled)), requiresReload = true)
+    }
+
+    fun setMixinEnabled(kind: MixinKind, enabled: Boolean) {
+        _shared.value = when (kind) {
+            MixinKind.PRE -> _shared.value.copy(enablePreMixin = enabled)
+            MixinKind.POST -> _shared.value.copy(enablePostMixin = enabled)
+        }
+        launchSharedPatch(mapOf(kind.sharedKey to JsonPrimitive(enabled)), requiresReload = true)
+        refreshRuleSets()
+    }
+
+    fun setDynamicColor(enabled: Boolean) {
+        _android.value = _android.value.copy(dynamicColor = enabled)
+        persistAndroid(requiresReload = false)
+    }
+
+    /**
+     * Persists the latest in-memory settings. Using the newest snapshot inside
+     * the mutex (instead of a captured transform) keeps rapid edits ordered:
+     * a queued write can never resurrect an older MTU or package selection.
+     */
+    private fun persistAndroid(requiresReload: Boolean, afterSave: (() -> Unit)? = null) {
+        scope.launch {
+            settingsMutex.withLock {
+                try {
+                    val updated = _android.value
+                    androidStore.save(updated)
+                    if (requiresReload && _running.value) _reloadNeeded.value = true
+                    afterSave?.invoke()
+                } catch (error: Exception) {
+                    emit(UiNotice(R.string.notice_settings_save_failed, detail = error.message))
+                }
+            }
+        }
+    }
+
+    fun setTunMtu(mtu: Int) {
+        if (mtu !in 576..65535) return
+        _android.value = _android.value.copy(tunMtu = mtu)
+        persistAndroid(requiresReload = true)
+    }
+
+    fun setTunStack(stack: String) {
+        val normalized = TunStackMode.normalize(stack)
+        _android.value = _android.value.copy(tunStack = normalized)
+        persistAndroid(requiresReload = true)
+    }
+
+    fun setTunAutoRoute(enabled: Boolean) {
+        _android.value = _android.value.copy(tunAutoRoute = enabled)
+        persistAndroid(requiresReload = true)
+    }
+
+    fun setTunStrictRoute(enabled: Boolean) {
+        _android.value = _android.value.copy(tunStrictRoute = enabled)
+        persistAndroid(requiresReload = true)
+    }
+
+    fun setLocalProxyEnabled(enabled: Boolean) {
+        _android.value = _android.value.copy(localProxyEnabled = enabled)
+        persistAndroid(requiresReload = true)
+    }
+
+    fun setLocalProxyPort(port: Int) {
+        if (port !in 1024..65535) return
+        _android.value = _android.value.copy(localProxyPort = port)
+        persistAndroid(requiresReload = true)
+    }
+
+    fun setPerAppMode(mode: String) {
+        if (mode !in setOf(PerAppProxyMode.OFF, PerAppProxyMode.ALLOW, PerAppProxyMode.DISALLOW)) return
+        _android.value = _android.value.copy(perAppProxyMode = mode)
+        persistAndroid(requiresReload = true)
+    }
+
+    fun setPerAppSelected(packageName: String, selected: Boolean) {
+        if (packageName.isBlank()) return
+        val updated = if (selected) {
+            _android.value.perAppProxyPackages + packageName
+        } else {
+            _android.value.perAppProxyPackages - packageName
+        }
+        _android.value = _android.value.copy(perAppProxyPackages = updated)
+        persistAndroid(requiresReload = true)
+    }
+
+    fun saveWebDav(url: String, username: String, password: String) {
+        val endpoint = WebDavEndpoint(url.trim(), username, password)
+        _android.value = _android.value.copy(
+            webDavUrl = endpoint.url,
+            webDavUsername = endpoint.username,
+            webDavPassword = endpoint.password,
+        )
+        persistAndroid(requiresReload = false) {
+            emit(UiNotice(R.string.notice_webdav_saved))
+        }
+    }
+
+    fun setClashMode(mode: String) {
+        val desired = normalizeClashMode(mode, client.clashModes.value.modes)
+        val persisted = persistedClashMode(desired)
+        _shared.value = _shared.value.copy(clashMode = persisted)
+        if (_running.value && client.connection.value == CoreConnectionState.CONNECTED) {
+            client.setClashMode(desired)
+        } else {
+            launchSharedPatch(mapOf("ClashMode" to JsonPrimitive(persisted)))
+        }
+    }
+
+    fun selectOutbound(groupTag: String, itemTag: String) {
+        val group = client.groups.value.firstOrNull { it.tag == groupTag }
+        if (group != null && !group.selectable) return
+        client.selectOutbound(groupTag, itemTag)
+    }
+
+    fun testGroup(groupTag: String) {
+        if (groupTag !in _testingGroups.value) {
+            _testingGroups.value = _testingGroups.value + groupTag
+        }
+        client.urlTest(groupTag)
+        scope.launch {
+            delay(4_000L)
+            _testingGroups.value = _testingGroups.value - groupTag
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Subscriptions / profiles / Mixin
+    // ------------------------------------------------------------------
+
+    private fun reloadProfilesLocked(): ProfileManager {
+        val manager = ProfileManager(coreDirectory)
+        manager.load()
+        _profiles.value = manager.profiles
+        _activeProfileId.value = manager.activeProfileId
+        return manager
+    }
+
+    fun refreshProfiles() {
+        scope.launch {
+            profileMutex.withLock {
+                runCatching { reloadProfilesLocked() }
+            }
+        }
+    }
+
+    fun importSubscription(url: String) {
+        val trimmed = url.trim()
+        if (!trimmed.startsWith("http://", true) && !trimmed.startsWith("https://", true)) {
+            emit(UiNotice(R.string.notice_invalid_subscription_url))
+            return
+        }
+        scope.launch {
+            profileMutex.withLock {
+                _profileBusy.value = true
+                try {
+                    val manager = reloadProfilesLocked()
+                    val item = manager.importOnline("", trimmed, intervalMinutes = 60)
+                    _profiles.value = manager.profiles
+                    _activeProfileId.value = manager.activeProfileId
+                    emit(UiNotice(R.string.notice_profile_imported, listOf(item.name)))
+                } catch (error: Exception) {
+                    emit(UiNotice(R.string.notice_profile_import_failed, detail = error.message))
+                } finally {
+                    _profileBusy.value = false
+                }
+            }
+        }
+    }
+
+    fun importLocalSubscription(uri: Uri) {
+        scope.launch {
+            profileMutex.withLock {
+                _profileBusy.value = true
+                var temp: Path? = null
+                try {
+                    val bytes = readUriBytes(uri, MAX_PROFILE_BYTES)
+                    temp = context.cacheDir.toPath().resolve("profile-import-${UUID.randomUUID()}.json")
+                    Files.write(temp, bytes)
+                    val display = displayName(uri)?.substringBeforeLast('.')?.takeIf { it.isNotBlank() }
+                    val manager = reloadProfilesLocked()
+                    val imported = manager.importLocal(temp, display)
+                    _profiles.value = manager.profiles
+                    _activeProfileId.value = manager.activeProfileId
+                    emit(UiNotice(R.string.notice_profile_imported, listOf(imported.name)))
+                } catch (error: Exception) {
+                    emit(UiNotice(R.string.notice_profile_import_failed, detail = error.message))
+                } finally {
+                    if (temp != null) runCatching { Files.deleteIfExists(temp) }
+                    _profileBusy.value = false
+                }
+            }
+        }
+    }
+
+    fun activateProfile(id: String) {
+        scope.launch {
+            profileMutex.withLock {
+                _profileBusy.value = true
+                try {
+                    val manager = reloadProfilesLocked()
+                    val item = manager.findById(id) ?: run {
+                        emit(UiNotice(R.string.notice_profile_missing))
+                        return@withLock
+                    }
+                    val changed = manager.setActive(item)
+                    _profiles.value = manager.profiles
+                    _activeProfileId.value = manager.activeProfileId
+                    if (changed) {
+                        emit(UiNotice(R.string.notice_profile_activated, listOf(item.name)))
+                        if (_running.value) {
+                            client.reloadCore()
+                            _reloadNeeded.value = false
+                        }
+                    }
+                } catch (error: Exception) {
+                    emit(UiNotice(R.string.notice_profile_activate_failed, detail = error.message))
+                } finally {
+                    _profileBusy.value = false
+                }
+            }
+        }
+    }
+
+    fun updateProfile(id: String) {
+        _updatingProfileId.value = id
+        scope.launch {
+            profileMutex.withLock {
+                _profileBusy.value = true
+                try {
+                    val manager = reloadProfilesLocked()
+                    val item = manager.findById(id) ?: run {
+                        emit(UiNotice(R.string.notice_profile_missing))
+                        return@withLock
+                    }
+                    if (!item.isRemote || item.url.isBlank()) {
+                        emit(UiNotice(R.string.notice_profile_local_not_updatable))
+                        return@withLock
+                    }
+                    val updated = manager.updateProfile(item)
+                    _profiles.value = manager.profiles
+                    emit(UiNotice(R.string.notice_profile_updated, listOf(updated?.name ?: item.name)))
+                    if (manager.activeProfileId == id && _running.value) {
+                        client.reloadCore()
+                        _reloadNeeded.value = false
+                    }
+                } catch (error: Exception) {
+                    emit(UiNotice(R.string.notice_profile_update_failed, detail = error.message))
+                } finally {
+                    _profileBusy.value = false
+                    if (_updatingProfileId.value == id) _updatingProfileId.value = null
+                }
+            }
+        }
+    }
+
+    fun deleteProfile(id: String) {
+        scope.launch {
+            profileMutex.withLock {
+                _profileBusy.value = true
+                try {
+                    val manager = reloadProfilesLocked()
+                    val item = manager.findById(id) ?: run {
+                        emit(UiNotice(R.string.notice_profile_missing))
+                        return@withLock
+                    }
+                    val wasActive = manager.activeProfileId == id
+                    manager.delete(item)
+                    _profiles.value = manager.profiles
+                    _activeProfileId.value = manager.activeProfileId
+                    emit(UiNotice(R.string.notice_profile_deleted, listOf(item.name)))
+                    if (wasActive && _running.value) {
+                        if (manager.profiles.isEmpty()) {
+                            stopCore()
+                        } else {
+                            client.reloadCore()
+                            _reloadNeeded.value = false
+                        }
+                    }
+                } catch (error: Exception) {
+                    emit(UiNotice(R.string.notice_profile_delete_failed, detail = error.message))
+                } finally {
+                    _profileBusy.value = false
+                }
+            }
+        }
+    }
+
+    suspend fun readMixin(kind: MixinKind): String = withContext(Dispatchers.IO) {
+        val file = coreDirectory.resolve(kind.fileName)
+        if (!Files.isRegularFile(file)) "" else runCatching {
+            Files.readAllBytes(file).toString(StandardCharsets.UTF_8)
+        }.getOrDefault("")
+    }
+
+    fun importMixin(kind: MixinKind, uri: Uri) {
+        scope.launch {
+            settingsMutex.withLock {
+                try {
+                    val bytes = readUriBytes(uri, MAX_MIXIN_BYTES)
+                    val text = bytes.toString(StandardCharsets.UTF_8)
+                    parseJsonObject(text, kind.fileName, allowEmpty = true)
+                    writeTextAtomically(coreDirectory.resolve(kind.fileName), text)
+                    val updated = persistSharedPatchLocked(mapOf(kind.sharedKey to JsonPrimitive(true)))
+                    if (_running.value) {
+                        when (kind) {
+                            MixinKind.PRE -> _shared.value = updated.copy(enablePreMixin = true)
+                            MixinKind.POST -> _shared.value = updated.copy(enablePostMixin = true)
+                        }
+                        _reloadNeeded.value = true
+                    }
+                    emit(UiNotice(R.string.notice_mixin_imported, listOf(kind.fileName)))
+                    refreshRuleSets()
+                } catch (error: Exception) {
+                    emit(UiNotice(R.string.notice_mixin_invalid, detail = error.message))
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Rule sets
+    // ------------------------------------------------------------------
+
+    private fun currentRuleSetBaseUrl(): String =
+        _shared.value.ruleSetBaseUrl.trim().ifBlank { RuleSetManager.DEFAULT_BASE_URL }
+
+    private fun activeProfilePathForRules(): Path? {
+        val profiles = ProfileManager(coreDirectory)
+        return runCatching {
+            profiles.load()
+            profiles.activeProfilePath()?.takeIf { Files.isRegularFile(it) }
+        }.getOrNull() ?: coreDirectory.resolve("config.json").takeIf { Files.isRegularFile(it) }
+    }
+
+    private fun refreshRulesLocked(manager: RuleSetManager = RuleSetManager(coreDirectory)): List<RuleSetFileInfo> {
+        val activePath = activeProfilePathForRules()
+        val shared = _shared.value
+        val baseUrl = currentRuleSetBaseUrl()
+        val scanned = manager.scan(
+            activeConfigPath = activePath,
+            enablePreMixin = shared.enablePreMixin,
+            enablePostMixin = shared.enablePostMixin,
+            includeRunningConfig = true,
+            baseUrl = baseUrl,
+        )
+        _rules.value = scanned
+        _pendingRuleCount.value = manager.countPendingRuleSets()
+        return scanned
+    }
+
+    fun refreshRuleSets(onDone: (() -> Unit)? = null) {
+        scope.launch {
+            ruleMutex.withLock {
+                try {
+                    refreshRulesLocked()
+                    onDone?.invoke()
+                } catch (error: Exception) {
+                    emit(UiNotice(R.string.notice_rule_scan_failed, detail = error.message))
+                }
+            }
+        }
+    }
+
+    fun repairMissingRuleSets() {
+        scope.launch {
+            ruleMutex.withLock {
+                _ruleBusy.value = true
+                try {
+                    val baseUrl = currentRuleSetBaseUrl()
+                    val manager = RuleSetManager(coreDirectory, defaultBaseUrl = baseUrl)
+                    val missing = refreshRulesLocked(manager).filter { it.status == RuleSetStatus.MISSING }
+                    if (missing.isEmpty()) {
+                        emit(UiNotice(R.string.notice_rules_none_missing))
+                        return@withLock
+                    }
+                    val results = missing.map {
+                        manager.acquireRuleSet(
+                            it.fileName,
+                            coreRunning = _running.value,
+                            force = false,
+                            baseUrl = baseUrl,
+                        )
+                    }
+                    finishRuleActionLocked(results)
+                } catch (error: Exception) {
+                    emit(UiNotice(R.string.notice_rules_action_failed, detail = error.message))
+                } finally {
+                    _ruleBusy.value = false
+                }
+            }
+        }
+    }
+
+    fun updateAllRuleSets() {
+        scope.launch {
+            ruleMutex.withLock {
+                _ruleBusy.value = true
+                try {
+                    val baseUrl = currentRuleSetBaseUrl()
+                    val shared = _shared.value
+                    val manager = RuleSetManager(coreDirectory, defaultBaseUrl = baseUrl)
+                    val activePath = activeProfilePathForRules()
+                    refreshRulesLocked(manager)
+                    val results = manager.updateAll(
+                        coreRunning = _running.value,
+                        baseUrl = baseUrl,
+                        activeConfigPath = activePath,
+                        enablePreMixin = shared.enablePreMixin,
+                        enablePostMixin = shared.enablePostMixin,
+                    )
+                    finishRuleActionLocked(results)
+                } catch (error: Exception) {
+                    emit(UiNotice(R.string.notice_rules_action_failed, detail = error.message))
+                } finally {
+                    _ruleBusy.value = false
+                }
+            }
+        }
+    }
+
+    private fun finishRuleActionLocked(results: List<RuleSetAcquireResult>) {
+        val manager = RuleSetManager(coreDirectory)
+        refreshRulesLocked(manager)
+        val succeeded = results.count { it.succeeded }
+        val pending = results.count { it.outcome == RuleSetOutcome.PENDING }
+        val failures = results.filterNot { it.succeeded }
+        if (pending > 0 && _running.value) _reloadNeeded.value = true
+        val detail = failures.take(3).joinToString("; ") { result ->
+            "${result.fileName}: ${result.error ?: result.outcome.name.lowercase(Locale.ROOT)}"
+        }.ifBlank { null }
+        emit(UiNotice(R.string.notice_rules_updated, listOf(succeeded, results.size, pending), detail))
+    }
+
+    // ------------------------------------------------------------------
+    // WebDAV and local backup restore
+    // ------------------------------------------------------------------
+
+    private fun currentEndpoint(): WebDavEndpoint {
+        val saved = _android.value
+        return WebDavEndpoint(saved.webDavUrl, saved.webDavUsername, saved.webDavPassword)
+    }
+
+    private fun refreshSyncStateLocked(manager: BackupRestoreManager = BackupRestoreManager(coreDirectory)) {
+        _syncState.value = runCatching { manager.loadSyncState() }.getOrNull()
+    }
+
+    fun refreshSyncState() {
+        scope.launch {
+            backupMutex.withLock { refreshSyncStateLocked() }
+        }
+    }
+
+    private suspend fun persistEndpointLocked(endpoint: WebDavEndpoint) {
+        settingsMutex.withLock {
+            val updated = _android.value.copy(
+                webDavUrl = endpoint.url.trim(),
+                webDavUsername = endpoint.username,
+                webDavPassword = endpoint.password,
+            )
+            androidStore.save(updated)
+            _android.value = updated
+        }
+    }
+
+    fun testWebDav(url: String, username: String, password: String) {
+        val endpoint = WebDavEndpoint(url.trim(), username, password)
+        if (endpoint.url.isEmpty()) {
+            emit(UiNotice(R.string.notice_webdav_url_missing))
+            return
+        }
+        scope.launch {
+            backupMutex.withLock {
+                _backupBusy.value = true
+                try {
+                    val probe = BackupRestoreManager(coreDirectory).probeRemote(endpoint)
+                    // Only replace the previously working endpoint after a
+                    // successful probe; a failed test keeps the saved config.
+                    persistEndpointLocked(endpoint)
+                    emit(
+                        UiNotice(
+                            if (probe.exists) R.string.notice_webdav_connected_existing
+                            else R.string.notice_webdav_connected_empty,
+                            detail = probe.lastModified,
+                        ),
+                    )
+                } catch (error: Exception) {
+                    emit(UiNotice(R.string.notice_webdav_test_failed, detail = error.message))
+                } finally {
+                    _backupBusy.value = false
+                }
+            }
+        }
+    }
+
+    fun backupNow() {
+        val endpoint = currentEndpoint()
+        if (endpoint.url.isBlank()) {
+            emit(UiNotice(R.string.notice_webdav_url_missing))
+            return
+        }
+        scope.launch {
+            backupMutex.withLock {
+                _backupBusy.value = true
+                _backupConflict.value = null
+                try {
+                    val manager = BackupRestoreManager(coreDirectory)
+                    val result = manager.autoBackup(endpoint)
+                    refreshSyncStateLocked(manager)
+                    when (result.status) {
+                        AutoBackupStatus.UPLOADED -> emit(
+                            UiNotice(
+                                R.string.notice_backup_uploaded,
+                                listOf(result.revision, formatBackupBytes(result.payloadBytes)),
+                            ),
+                        )
+
+                        AutoBackupStatus.SKIPPED_NO_CHANGES -> emit(UiNotice(R.string.notice_backup_up_to_date))
+                        AutoBackupStatus.SKIPPED_REMOTE_NEWER -> {
+                            val check = runCatching { manager.checkRemoteConflict(endpoint) }.getOrNull()
+                            _backupConflict.value = BackupConflictUi(
+                                remoteSourceDevice = check?.remoteSourceDevice
+                                    ?: result.remoteSourceDevice,
+                                remoteUpdatedAt = check?.remoteUpdatedAt ?: result.remoteUpdatedAt,
+                                remoteLastModified = check?.remoteLastModified ?: result.remoteLastModified,
+                                suggestedRevision = check?.suggestedNextRevision
+                                    ?: ((result.revision.takeIf { it > 0 } ?: 0) + 1),
+                            )
+                        }
+
+                        AutoBackupStatus.FAILED -> emit(
+                            UiNotice(R.string.notice_backup_failed, detail = result.errorMessage),
+                        )
+                    }
+                } catch (error: Exception) {
+                    emit(UiNotice(R.string.notice_backup_failed, detail = error.message))
+                } finally {
+                    _backupBusy.value = false
+                }
+            }
+        }
+    }
+
+    fun dismissBackupConflict() {
+        _backupConflict.value = null
+    }
+
+    /** Conflict resolution path 1: download cloud, restore safely, recompute local baseline. */
+    fun pullCloudAndRestore() {
+        _backupConflict.value = null
+        restoreFromCloud(R.string.notice_restore_done)
+    }
+
+    /** Conflict resolution path 2: explicit user override, monotonic revision, no data merge. */
+    fun forcePushCloud() {
+        val endpoint = currentEndpoint()
+        if (endpoint.url.isBlank()) {
+            emit(UiNotice(R.string.notice_webdav_url_missing))
+            return
+        }
+        scope.launch {
+            backupMutex.withLock {
+                _backupBusy.value = true
+                _backupConflict.value = null
+                try {
+                    val manager = BackupRestoreManager(coreDirectory)
+                    val result = manager.forceBackup(endpoint)
+                    refreshSyncStateLocked(manager)
+                    emit(
+                        UiNotice(
+                            R.string.notice_backup_uploaded,
+                            listOf(
+                                result.manifest?.revision ?: 0,
+                                formatBackupBytes(result.payloadBytes),
+                            ),
+                        ),
+                    )
+                } catch (error: Exception) {
+                    emit(UiNotice(R.string.notice_backup_failed, detail = error.message))
+                } finally {
+                    _backupBusy.value = false
+                }
+            }
+        }
+    }
+
+    fun restoreFromCloud() {
+        restoreFromCloud(R.string.notice_restore_done)
+    }
+
+    private fun restoreFromCloud(@androidx.annotation.StringRes successRes: Int) {
+        val endpoint = currentEndpoint()
+        if (endpoint.url.isBlank()) {
+            emit(UiNotice(R.string.notice_webdav_url_missing))
+            return
+        }
+        scope.launch {
+            backupMutex.withLock {
+                _backupBusy.value = true
+                _backupConflict.value = null
+                try {
+                    val manager = BackupRestoreManager(coreDirectory)
+                    val result = manager.restoreFromWebDav(
+                        endpoint = endpoint,
+                        repairMissingRuleSets = true,
+                        ruleSetManager = RuleSetManager(coreDirectory),
+                        coreRunning = _running.value,
+                    )
+                    completeRestoreLocked(result.filesRestored, result.missingRuleSets.size, successRes)
+                } catch (error: Exception) {
+                    emit(UiNotice(R.string.notice_restore_failed, detail = error.message))
+                } finally {
+                    _backupBusy.value = false
+                }
+            }
+        }
+    }
+
+    fun exportLocalBackup(uri: Uri) {
+        scope.launch {
+            backupMutex.withLock {
+                _backupBusy.value = true
+                try {
+                    val bytes = BackupRestoreManager(coreDirectory).createBackup()
+                    val output = context.contentResolver.openOutputStream(uri, "w")
+                        ?: throw IllegalStateException("Cannot open output document")
+                    output.use { it.write(bytes) }
+                    emit(UiNotice(R.string.notice_backup_exported, listOf(formatBackupBytes(bytes.size))))
+                } catch (error: Exception) {
+                    emit(UiNotice(R.string.notice_backup_export_failed, detail = error.message))
+                } finally {
+                    _backupBusy.value = false
+                }
+            }
+        }
+    }
+
+    fun importLocalBackup(uri: Uri) {
+        scope.launch {
+            backupMutex.withLock {
+                _backupBusy.value = true
+                try {
+                    val bytes = readUriBytes(uri, MAX_BACKUP_BYTES)
+                    val manager = BackupRestoreManager(coreDirectory)
+                    val result = manager.restore(
+                        zipBytes = bytes,
+                        repairMissingRuleSets = true,
+                        ruleSetManager = RuleSetManager(coreDirectory),
+                        coreRunning = _running.value,
+                    )
+                    completeRestoreLocked(
+                        result.filesRestored,
+                        result.missingRuleSets.size,
+                        R.string.notice_restore_done,
+                    )
+                } catch (error: Exception) {
+                    emit(UiNotice(R.string.notice_restore_failed, detail = error.message))
+                } finally {
+                    _backupBusy.value = false
+                }
+            }
+        }
+    }
+
+    /**
+     * Called while backupMutex is held. Restored files can replace every shared
+     * setting, so reload in-memory state, then ask :bg to rebuild/hot-switch.
+     */
+    private suspend fun completeRestoreLocked(filesRestored: Int, missingSets: Int, successRes: Int) {
+        val oldLanguage = _shared.value.language
+        reloadSettingsFromDisk()
+        val newLanguage = _shared.value.language
+        val profileRefresh = runCatching { reloadProfilesLocked() }
+        val ruleRefresh = runCatching { refreshRulesLocked() }
+        runCatching { refreshSyncStateLocked() }
+        val refreshFailure = profileRefresh.exceptionOrNull() ?: ruleRefresh.exceptionOrNull()
+        if (refreshFailure != null) {
+            emit(UiNotice(R.string.notice_restore_failed, detail = refreshFailure.message))
+            return
+        }
+        if (_running.value) {
+            client.reloadCore()
+            _reloadNeeded.value = false
+        }
+        emit(UiNotice(successRes, listOf(filesRestored, missingSets)))
+        if (newLanguage != oldLanguage) {
+            withContext(Dispatchers.Main.immediate) {
+                runCatching { AppLocales.apply(newLanguage) }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Installed apps
+    // ------------------------------------------------------------------
+
+    @Suppress("DEPRECATION")
+    fun loadInstalledApps(force: Boolean = false) {
+        if (appContext == null) return
+        if (_appsLoading.value || (!force && _installedApps.value.isNotEmpty())) return
+        scope.launch {
+            _appsLoading.value = true
+            try {
+                val pm = context.packageManager
+                val infos = pm.getInstalledApplications(0)
+                val own = context.packageName
+                val result = infos.asSequence()
+                    .filter { it.packageName != own }
+                    .map { info ->
+                        val isSystem = info.flags.and(ApplicationInfo.FLAG_SYSTEM) != 0 ||
+                            info.flags.and(ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
+                        InstalledApp(
+                            packageName = info.packageName,
+                            label = runCatching { pm.getApplicationLabel(info).toString() }
+                                .getOrDefault(info.packageName),
+                            isSystem = isSystem,
+                        )
+                    }
+                    .sortedWith(compareBy<InstalledApp> { it.isSystem }.thenBy { it.label.lowercase(Locale.getDefault()) })
+                    .toList()
+                _installedApps.value = result
+                AppIconCache.preload(context, result.map { it.packageName })
+            } catch (error: Exception) {
+                emit(UiNotice(R.string.notice_apps_load_failed, detail = error.message))
+            } finally {
+                _appsLoading.value = false
+            }
+        }
+    }
+
+    fun ensureNativeVersion() {
+        if (_nativeVersion.value.isNotBlank()) return
+        loadNativeVersion()
+    }
+
+    // ------------------------------------------------------------------
+    // ContentResolver helpers
+    // ------------------------------------------------------------------
+
+    private fun displayName(uri: Uri): String? {
+        return try {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0) else null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun readUriBytes(uri: Uri, limit: Int): ByteArray {
+        val input = context.contentResolver.openInputStream(uri)
+            ?: throw IllegalStateException("Cannot open input document")
+        return input.use { readLimited(it, limit) }
+    }
+
+    private fun readLimited(input: InputStream, limit: Int): ByteArray {
+        val output = ByteArrayOutputStream()
+        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+        var total = 0
+        while (true) {
+            val read = input.read(buffer)
+            if (read < 0) break
+            total += read
+            if (total > limit) throw IllegalStateException("File exceeds ${formatBackupBytes(limit)} limit")
+            output.write(buffer, 0, read)
+        }
+        return output.toByteArray()
+    }
+
+    private fun writeTextAtomically(target: Path, text: String) {
+        val parent = target.parent
+        if (parent != null) Files.createDirectories(parent)
+        val temp = target.resolveSibling(".${target.fileName}.${UUID.randomUUID()}.tmp")
+        try {
+            Files.write(temp, text.toByteArray(StandardCharsets.UTF_8))
+            try {
+                Files.move(temp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            } catch (_: Exception) {
+                Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING)
+            }
+        } finally {
+            runCatching { Files.deleteIfExists(temp) }
+        }
+    }
+
+    private fun formatBackupBytes(bytes: Int): String = when {
+        bytes < 1024 -> "$bytes B"
+        bytes < 1024 * 1024 -> String.format(Locale.ROOT, "%.1f KB", bytes / 1024.0)
+        else -> String.format(Locale.ROOT, "%.1f MB", bytes / (1024.0 * 1024.0))
+    }
+
+    override fun close() {
+        runCatching { client.close() }
+        scope.cancel()
+    }
+
+    companion object {
+        private const val MAX_PROFILE_BYTES = 16 * 1024 * 1024
+        private const val MAX_MIXIN_BYTES = 2 * 1024 * 1024
+        private const val MAX_BACKUP_BYTES = 64 * 1024 * 1024
+    }
+}

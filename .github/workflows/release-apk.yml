@@ -1,8 +1,7 @@
 name: Release APK
 
-# Phase 1 publishing skeleton. It compiles libbox from the official tag,
-# stages app/libs/libbox.aar and runs the normal Android release task.
-# Native-library wiring and release hardening are completed in Phase 4.
+# Release pipeline. It compiles libbox from the official tag, stages
+# app/libs/libbox.aar, then packages the Android release with ABI filtering.
 on:
   workflow_dispatch:
     inputs:
@@ -18,7 +17,7 @@ on:
       version_name:
         description: 'Release version/tag, for example v1.0.0'
         required: true
-        default: 'v0.1.0-phase1'
+        default: 'v1.0.0'
         type: string
       sing_box_version:
         description: 'Official sing-box version or latest-1.14'
@@ -48,6 +47,7 @@ jobs:
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
       version_name: ${{ steps.matrix.outputs.version_name }}
+      version_code: ${{ steps.matrix.outputs.version_code }}
     steps:
       - name: Select APK variants
         id: matrix
@@ -58,10 +58,15 @@ jobs:
           REQUESTED_VERSION: ${{ inputs.version_name || github.ref_name }}
         run: |
           set -euo pipefail
-          version_name="${REQUESTED_VERSION:-v0.1.0-phase1}"
+          version_name="${REQUESTED_VERSION:-v1.0.0}"
           if [[ ! "$version_name" =~ ^v[0-9A-Za-z._-]+$ ]]; then
             echo "::error::version_name must start with v and contain only letters, digits, dot, underscore or hyphen."
             exit 1
+          fi
+          if [[ "$version_name" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)([-.][0-9A-Za-z.-]+)?$ ]]; then
+            version_code=$((10#${BASH_REMATCH[1]} * 10000 + 10#${BASH_REMATCH[2]} * 100 + 10#${BASH_REMATCH[3]}))
+          else
+            version_code=10000
           fi
           arm64='{"variant":"arm64-v8a","libbox_artifact":"libbox-android-arm64"}'
           universal='{"variant":"universal","libbox_artifact":"libbox-android-universal"}'
@@ -74,7 +79,8 @@ jobs:
           fi
           echo "matrix=${matrix}" >> "$GITHUB_OUTPUT"
           echo "version_name=${version_name}" >> "$GITHUB_OUTPUT"
-          echo "Release ${version_name}: ${matrix}"
+          echo "version_code=${version_code}" >> "$GITHUB_OUTPUT"
+          echo "Release ${version_name} (versionCode ${version_code}): ${matrix}"
 
   build-libbox:
     name: Build official libbox
@@ -95,6 +101,7 @@ jobs:
     env:
       VARIANT: ${{ matrix.variant }}
       VERSION_NAME: ${{ needs.prepare.outputs.version_name }}
+      VERSION_CODE: ${{ needs.prepare.outputs.version_code }}
     steps:
       - name: Checkout SingboxMD
         uses: actions/checkout@v4
@@ -126,7 +133,7 @@ jobs:
           name: ${{ matrix.libbox_artifact }}
           path: app/libs
 
-      - name: Stage libbox.aar for Phase 4 integration
+      - name: Verify staged libbox.aar
         shell: bash
         run: |
           set -euo pipefail
@@ -141,7 +148,9 @@ jobs:
           set -euo pipefail
           ./gradlew :app:assembleRelease --no-daemon --console=plain \
             -Psingboxmd.abiVariant="${VARIANT}" \
-            -Psingboxmd.singBoxVersion="${SING_BOX_VERSION}"
+            -Psingboxmd.singBoxVersion="${SING_BOX_VERSION}" \
+            -Psingboxmd.versionName="${VERSION_NAME#v}" \
+            -Psingboxmd.versionCode="${VERSION_CODE}"
 
       - name: Package and optionally sign APK
         id: package

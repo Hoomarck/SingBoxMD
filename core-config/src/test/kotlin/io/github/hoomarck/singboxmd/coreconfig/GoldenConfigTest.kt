@@ -41,7 +41,7 @@ class GoldenConfigTest(
     fun goldenConfigMatchesExpected() {
         val fixtureRoot = locateRepoRoot().resolve("docs/golden-fixtures")
         val casePath = fixtureRoot.resolve(caseRelativePath)
-        val case = RelaxedJson.parseToJsonElement(Files.readString(casePath, StandardCharsets.UTF_8)).jsonObject
+        val case = RelaxedJson.parseToJsonElement(readUtf8(casePath)).jsonObject
         val inputs = case.getValue("inputs").jsonObject
         val optionJson = inputs.getValue("options").jsonObject
 
@@ -50,13 +50,13 @@ class GoldenConfigTest(
         stageListedFiles(filesDir, inputs["files"]?.jsonArray)
 
         val profile = RelaxedJson.parseToJsonElement(
-            Files.readString(casePath.parent.resolve(inputs.getValue("profile").jsonPrimitive.content), StandardCharsets.UTF_8),
+            readUtf8(casePath.parent.resolve(inputs.getValue("profile").jsonPrimitive.content)),
         ).jsonObject
         val preMixin = inputs["mixinPre"]?.jsonPrimitive?.contentOrNull?.let {
-            Files.readString(casePath.parent.resolve(it), StandardCharsets.UTF_8)
+            readUtf8(casePath.parent.resolve(it))
         }
         val postMixin = inputs["mixinPost"]?.jsonPrimitive?.contentOrNull?.let {
-            Files.readString(casePath.parent.resolve(it), StandardCharsets.UTF_8)
+            readUtf8(casePath.parent.resolve(it))
         }
         val tunJson = optionJson.getValue("tun").jsonObject
         val savedNodes = optionJson["lastSelectedNodes"]?.jsonObject?.mapValues { (_, value) ->
@@ -76,6 +76,9 @@ class GoldenConfigTest(
                 mtu = tunJson.getValue("mtu").jsonPrimitive.content.toInt(),
                 autoRoute = tunJson.getValue("autoRoute").jsonPrimitive.content.toBooleanStrict(),
                 strictRoute = tunJson.getValue("strictRoute").jsonPrimitive.content.toBooleanStrict(),
+                // Pre-stack fixtures deliberately omit this key and lock the
+                // legacy "no stack" JSON; production TunOptions defaults to gVisor.
+                stack = tunJson["stack"]?.jsonPrimitive?.contentOrNull ?: "",
             ),
             lastSelectedNodes = savedNodes,
         )
@@ -83,13 +86,13 @@ class GoldenConfigTest(
         val result = RuntimeConfigBuilder().build(profile, options, preMixin, postMixin)
 
         val expectedRelative = case.getValue("expected").jsonObject.getValue("runningConfig").jsonPrimitive.content
-        val expectedText = Files.readString(casePath.parent.resolve(expectedRelative), StandardCharsets.UTF_8)
+        val expectedText = readUtf8(casePath.parent.resolve(expectedRelative))
             .replace("{{FILES_DIR}}", normalizedFilesDir)
         val expected = RelaxedJson.parseToJsonElement(expectedText)
 
         assertJsonEquivalent("$", expected, result.config)
         assertTrue("running_config.json must exist", Files.isRegularFile(result.path))
-        val persisted = RelaxedJson.parseToJsonElement(Files.readString(result.path, StandardCharsets.UTF_8))
+        val persisted = RelaxedJson.parseToJsonElement(readUtf8(result.path))
         assertJsonEquivalent("$", expected, persisted)
         assertTrue("running_config.json must not be empty", Files.size(result.path) > 0L)
     }
@@ -124,7 +127,7 @@ class GoldenConfigTest(
         @Parameterized.Parameters(name = "{0}")
         fun fixtures(): List<Array<Any>> {
             val manifest = RelaxedJson.parseToJsonElement(
-                Files.readString(locateRepoRoot().resolve("docs/golden-fixtures/manifest.json"), StandardCharsets.UTF_8),
+                readUtf8(locateRepoRoot().resolve("docs/golden-fixtures/manifest.json")),
             ).jsonObject
             val cases = manifest.getValue("cases").jsonArray
             check(cases.size == 8) { "Expected 8 Phase 1 Golden fixtures, found ${cases.size}" }

@@ -14,13 +14,13 @@ import java.util.Locale
 class ConfigSyntaxException(message: String, cause: Throwable? = null) : IllegalArgumentException(message, cause)
 
 @OptIn(ExperimentalSerializationApi::class)
-internal val RelaxedJson: Json = Json {
+val RelaxedJson: Json = Json {
     allowTrailingComma = true
     isLenient = false
 }
 
 @OptIn(ExperimentalSerializationApi::class)
-internal val PrettyJson: Json = Json {
+val PrettyJson: Json = Json {
     prettyPrint = true
     prettyPrintIndent = "  "
 }
@@ -183,7 +183,7 @@ internal fun stripJsonComments(text: String): String {
     return output.toString()
 }
 
-internal fun parseJsonObject(text: String, source: String = "config", allowEmpty: Boolean = false): JsonObject {
+fun parseJsonObject(text: String, source: String = "config", allowEmpty: Boolean = false): JsonObject {
     val withoutBom = text.removePrefix("\uFEFF")
     val cleaned = stripJsonComments(withoutBom).trim()
     if (cleaned.isEmpty()) {

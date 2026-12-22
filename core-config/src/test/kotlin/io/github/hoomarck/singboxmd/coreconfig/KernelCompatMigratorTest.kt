@@ -65,6 +65,15 @@ class KernelCompatMigratorTest {
     }
 
     @Test
+    fun forward115_windowValue_acceptsUnicodeWhitespaceAndDigitsOnBothEngines() {
+        val input = """
+            {"outbounds":[{"type":"naive","tag":"h2","quic":false,"stream_receive_window":"${'\u00A0'}１６${'\u3000'}MiB${'\u00A0'}"}]}
+        """.trimIndent()
+        val outbounds = migrate(input, "1.15.0").getValue("outbounds").jsonArray.map { it.jsonObject }
+        assertEquals("8MiB", outbounds.single().getValue("stream_receive_window").jsonPrimitive.content)
+    }
+
+    @Test
     fun legacyDnsMigration_supportsHttpsH3DhcpTcp_andBracketedIpv6() {
         val config = migrate(
             """

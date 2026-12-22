@@ -23,7 +23,12 @@ object KernelCompatMigrator {
 
     private val LEGACY_114_DNS_KEYS = setOf("server", "action", "invert")
     private val NO_DOMAIN_RESOLVER_TYPES = setOf("fakeip", "predefined")
-    private val WINDOW_UNIT = Regex("""^\s*(\d+(?:\.\d+)?)\s*([KMGTPE]?i?B)?\s*$""")
+    // Explicit Unicode classes have identical semantics on the JVM and Android ICU.
+    private const val UNICODE_SPACE = """[\s\p{Z}]"""
+    private const val UNICODE_DIGIT = """[\d\p{Nd}]"""
+    private val WINDOW_UNIT = Regex(
+        """^${UNICODE_SPACE}*(${UNICODE_DIGIT}+(?:\.${UNICODE_DIGIT}+)?)${UNICODE_SPACE}*([KMGTPE]?i?B)?${UNICODE_SPACE}*$""",
+    )
 
     @JvmStatic
     fun migrate(root: JsonObject, kernelVersion: KernelVersion): ConfigTransformResult {
@@ -457,11 +462,22 @@ object KernelCompatMigrator {
             is JString -> {
                 val match = WINDOW_UNIT.matchEntire(value.value)
                     ?: throw ConfigSyntaxException("无法将 stream_receive_window 减半：${value.value}")
-                val halved = BigDecimal(match.groupValues[1]).divide(divisor).stripTrailingZeros().toPlainString()
+                val halved = BigDecimal(toAsciiDigits(match.groupValues[1]))
+                    .divide(divisor)
+                    .stripTrailingZeros()
+                    .toPlainString()
                 JString(halved + match.groupValues[2])
             }
 
             else -> throw ConfigSyntaxException("无法将 stream_receive_window 减半：$value")
+        }
+    }
+
+    /** BigDecimal only parses ASCII digits; normalize any \p{Nd} match first. */
+    private fun toAsciiDigits(value: String): String = buildString(value.length) {
+        for (ch in value) {
+            val digit = Character.digit(ch, 10)
+            append(if (digit in 0..9) ('0' + digit) else ch)
         }
     }
 }

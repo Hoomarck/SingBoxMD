@@ -28,7 +28,8 @@ data class KernelVersion(val major: Int, val minor: Int, val patch: Int = 0) : C
     override fun toString(): String = "$major.$minor.$patch"
 
     companion object {
-        private val VERSION_PATTERN = Regex("""(\d+)\.(\d+)(?:\.(\d+))?""")
+        private const val UNICODE_DIGIT = """[\d\p{Nd}]"""
+        private val VERSION_PATTERN = Regex("""(${UNICODE_DIGIT}+)\.(${UNICODE_DIGIT}+)(?:\.(${UNICODE_DIGIT}+))?""")
 
         /**
          * Accepts a plain semantic version or a sing-box "version x.y.z" line.
@@ -39,31 +40,40 @@ data class KernelVersion(val major: Int, val minor: Int, val patch: Int = 0) : C
             val match = VERSION_PATTERN.find(value)
                 ?: throw IllegalArgumentException("无法识别内核版本：$value")
             return KernelVersion(
-                major = match.groupValues[1].toInt(),
-                minor = match.groupValues[2].toInt(),
-                patch = match.groupValues[3].takeIf { it.isNotEmpty() }?.toInt() ?: 0,
+                major = parseDigits(match.groupValues[1]),
+                minor = parseDigits(match.groupValues[2]),
+                patch = match.groupValues[3].takeIf { it.isNotEmpty() }?.let(::parseDigits) ?: 0,
             )
+        }
+
+        private fun parseDigits(value: String): Int = value.fold(0) { result, ch ->
+            val digit = Character.digit(ch, 10)
+            Math.addExact(Math.multiplyExact(result, 10), digit)
         }
     }
 }
 
-/** Android TUN settings. There is deliberately no stack or Windows interface name. */
+/** Android TUN settings. [stack] is only emitted for sing-box versions before 1.15. */
 data class TunOptions(
     val mtu: Int = 9000,
     val autoRoute: Boolean = true,
     val strictRoute: Boolean = true,
+    val stack: String = "gvisor",
 )
 
 /** Inputs for one Android runtime-config build. */
 data class RuntimeConfigOptions(
     val filesDir: Path,
     val kernelVersion: KernelVersion,
+    /** Retained for fixture/API compatibility; Android always injects TUN. */
     val tunEnabled: Boolean = true,
     val enableIpv6: Boolean = false,
     val enablePreMixin: Boolean = false,
     val enablePostMixin: Boolean = false,
     val clashMode: String = "Rule",
     val localProxyEnabled: Boolean = false,
+    /** null preserves an existing mixed/http inbound port; Android settings pass an explicit value. */
+    val localProxyPort: Int? = null,
     val tun: TunOptions = TunOptions(),
     val lastSelectedNodes: Map<String, String> = emptyMap(),
     val rulesetsDirectory: Path = filesDir.resolve("rulesets"),
