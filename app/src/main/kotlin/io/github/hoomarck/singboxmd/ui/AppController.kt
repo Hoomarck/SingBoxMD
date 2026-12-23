@@ -29,10 +29,18 @@ import io.github.hoomarck.singboxmd.ipc.CoreProcessMarker
 import io.github.hoomarck.singboxmd.ipc.LibboxClient
 import io.github.hoomarck.singboxmd.ipc.normalizeClashMode
 import io.github.hoomarck.singboxmd.ipc.persistedClashMode
+import io.github.hoomarck.singboxmd.net.ChannelIpResult
+import io.github.hoomarck.singboxmd.net.ConnectivityCheckService
+import io.github.hoomarck.singboxmd.net.ConnectivityChecker
+import io.github.hoomarck.singboxmd.net.ConnectivityParser
+import io.github.hoomarck.singboxmd.net.ConnectivityResult
+import io.github.hoomarck.singboxmd.net.ProxyProbeStatus
 import io.github.hoomarck.singboxmd.ui.components.AppIconCache
 import io.github.hoomarck.singboxmd.ui.theme.ThemePolicy
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -71,6 +79,8 @@ class AppController internal constructor(
     private val marker: CoreProcessMarker = CoreProcessMarker(coreDirectory),
     val client: LibboxClient,
     private val runBackgroundInit: Boolean = true,
+    private val connectivityChecker: ConnectivityChecker = ConnectivityCheckService(coreDirectory),
+    private val connectivityAutoDelayMs: Long = CONNECTIVITY_AUTO_DELAY_MS,
 ) : AutoCloseable {
     /** Android-facing constructor used by MainActivity. */
     constructor(application: Application) : this(
@@ -163,6 +173,20 @@ class AppController internal constructor(
     private val _running = MutableStateFlow(runCatching { marker.isRunning() }.getOrDefault(false))
     val running = _running.asStateFlow()
 
+    private val _connectivityResult = MutableStateFlow<ConnectivityResult?>(null)
+    val connectivityResult = _connectivityResult.asStateFlow()
+
+    private val _connectivityChecking = MutableStateFlow(false)
+    val connectivityChecking = _connectivityChecking.asStateFlow()
+
+    private val _connectivityIpMasked = MutableStateFlow(true)
+    val connectivityIpMasked = _connectivityIpMasked.asStateFlow()
+
+    private val connectivityLock = Any()
+    private var connectivityJob: Job? = null
+    private var connectivityAutoJob: Job? = null
+    private var connectivityGeneration: Long = 0L
+
     init {
         if (runBackgroundInit) {
             // Observe the command channel to clear optimistic start state, and keep
@@ -185,6 +209,18 @@ class AppController internal constructor(
                 while (isActive) {
                     if (foreground) pollVpnStateOnce()
                     delay(1_000L)
+                }
+            }
+            // Auto-check once after the VPN transitions to CONNECTED while the
+            // UI is foreground. No periodic background probing is scheduled.
+            scope.launch {
+                var wasConnected = false
+                client.connection.collectLatest { state ->
+                    val connected = state == CoreConnectionState.CONNECTED
+                    if (connected && !wasConnected && foreground) {
+                        scheduleConnectivityCheckAfterConnect()
+                    }
+                    wasConnected = connected
                 }
             }
             refreshProfiles()
@@ -252,6 +288,7 @@ class AppController internal constructor(
 
     @Synchronized
     private fun abandonVpnSession() {
+        cancelConnectivityCheck(resetProxy = true)
         client.disconnect()
         _coreRequested.value = false
         _markerRunning.value = false
@@ -300,6 +337,7 @@ class AppController internal constructor(
 
     /** Call from Activity.onStop. The VPN keeps running in :bg; only the UI IPC closes. */
     fun onBackground() {
+        cancelConnectivityCheck(resetProxy = false)
         synchronized(lifecycleLock) {
             foreground = false
             client.disconnect()
@@ -359,6 +397,7 @@ class AppController internal constructor(
     }
 
     fun stopCore() {
+        cancelConnectivityCheck(resetProxy = true)
         _coreRequested.value = false
         stopRequested = true
         _reloadNeeded.value = false
@@ -379,6 +418,138 @@ class AppController internal constructor(
             loadRuntimeOrder()
         }
         emit(UiNotice(R.string.notice_reload_requested))
+    }
+
+    // ------------------------------------------------------------------
+    // Connectivity & exit IP (one-shot, foreground-only)
+    // ------------------------------------------------------------------
+
+    /** Manual refresh; ignores taps while a check is already in flight. */
+    fun checkConnectivity() {
+        synchronized(connectivityLock) {
+            if (_connectivityChecking.value) return
+            connectivityAutoJob?.cancel()
+            connectivityAutoJob = null
+            startConnectivityCheckLocked()
+        }
+    }
+
+    fun toggleConnectivityIpMasked() {
+        _connectivityIpMasked.value = !_connectivityIpMasked.value
+    }
+
+    fun setConnectivityIpMasked(masked: Boolean) {
+        _connectivityIpMasked.value = masked
+    }
+
+    /**
+     * One-tap repair for LOCAL_PROXY_DISABLED: persist localProxyEnabled=true,
+     * hot-reload the running core so it injects the mixed inbound, then run one
+     * fresh check after the rewritten config exposes the local port.
+     */
+    fun enableLocalProxyAndReload() {
+        _android.value = _android.value.copy(localProxyEnabled = true)
+        persistAndroid(requiresReload = false) {
+            if (_running.value) {
+                _reloadNeeded.value = false
+                client.reloadCore()
+            }
+            emit(UiNotice(R.string.notice_local_proxy_enabled_reloading))
+            scope.launch {
+                delay(600L)
+                val deadline = System.nanoTime() + 3_000_000_000L
+                while (System.nanoTime() < deadline) {
+                    if (!foreground || !_running.value) return@launch
+                    val config = coreDirectory.resolve("running_config.json")
+                    val port = runCatching {
+                        if (!Files.isRegularFile(config)) null
+                        else ConnectivityParser.findLocalProxyPort(
+                            String(Files.readAllBytes(config), StandardCharsets.UTF_8),
+                        )
+                    }.getOrNull()
+                    if (port != null) break
+                    delay(150L)
+                }
+                delay(250L)
+                if (foreground && _running.value && runCatching { marker.isRunning() }.getOrDefault(false)) {
+                    checkConnectivity()
+                }
+            }
+        }
+    }
+
+    private fun scheduleConnectivityCheckAfterConnect() {
+        synchronized(connectivityLock) {
+            connectivityAutoJob?.cancel()
+            connectivityAutoJob = scope.launch {
+                delay(connectivityAutoDelayMs)
+                if (!foreground) return@launch
+                if (!runCatching { marker.isRunning() }.getOrDefault(false)) return@launch
+                if (client.connection.value != CoreConnectionState.CONNECTED) return@launch
+                startConnectivityCheck()
+            }
+        }
+    }
+
+    private fun startConnectivityCheck() {
+        synchronized(connectivityLock) {
+            if (_connectivityChecking.value) return
+            connectivityAutoJob = null
+            startConnectivityCheckLocked()
+        }
+    }
+
+    private fun startConnectivityCheckLocked() {
+        connectivityJob?.cancel()
+        val generation = ++connectivityGeneration
+        _connectivityChecking.value = true
+        connectivityJob = scope.launch {
+            var result: ConnectivityResult? = null
+            var failure: Throwable? = null
+            try {
+                val coreRunning = runCatching { marker.isRunning() }.getOrDefault(false)
+                result = connectivityChecker.check(coreRunning)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (error: Throwable) {
+                failure = error
+            } finally {
+                val applied = synchronized(connectivityLock) {
+                    if (generation != connectivityGeneration) {
+                        false
+                    } else {
+                        if (result != null) _connectivityResult.value = result
+                        _connectivityChecking.value = false
+                        connectivityJob = null
+                        true
+                    }
+                }
+                if (applied && failure != null) {
+                    emit(UiNotice(R.string.notice_connectivity_check_failed, detail = failure?.message))
+                }
+            }
+        }
+    }
+
+    private fun cancelConnectivityCheck(resetProxy: Boolean) {
+        synchronized(connectivityLock) {
+            connectivityGeneration++
+            connectivityAutoJob?.cancel()
+            connectivityAutoJob = null
+            connectivityJob?.cancel()
+            connectivityJob = null
+            _connectivityChecking.value = false
+            if (resetProxy) {
+                val current = _connectivityResult.value ?: return@synchronized
+                _connectivityResult.value = current.copy(
+                    proxy = ChannelIpResult.EMPTY,
+                    googleMs = -1L,
+                    githubMs = -1L,
+                    cloudflareMs = -1L,
+                    proxyStatus = ProxyProbeStatus.CORE_STOPPED,
+                )
+            }
+        }
     }
 
     private fun loadRuntimeOrder() {
@@ -756,6 +927,33 @@ class AppController internal constructor(
         if (!Files.isRegularFile(file)) "" else runCatching {
             Files.readAllBytes(file).toString(StandardCharsets.UTF_8)
         }.getOrDefault("")
+    }
+
+    /**
+     * Validates and atomically writes an edited Mixin, preserving the user's
+     * text and comments verbatim. Returns whether a hot reload is needed
+     * (mixin enabled, content non-empty, VPN running); the caller decides when
+     * to call [reloadCore]. The Mixin switch state is never changed here.
+     */
+    suspend fun saveMixin(kind: MixinKind, content: String): Result<Boolean> = withContext(Dispatchers.IO) {
+        runCatching {
+            val validation = MixinEditorValidator.validate(content, kind.fileName)
+            if (!validation.isValid) {
+                throw IllegalArgumentException(validation.errorMessage ?: "无效的 Mixin JSONC")
+            }
+            val needsReload = settingsMutex.withLock {
+                writeTextAtomically(coreDirectory.resolve(kind.fileName), content)
+                val enabled = when (kind) {
+                    MixinKind.PRE -> _shared.value.enablePreMixin
+                    MixinKind.POST -> _shared.value.enablePostMixin
+                }
+                val needed = _running.value && enabled && content.isNotBlank()
+                if (needed) _reloadNeeded.value = true
+                needed
+            }
+            refreshRuleSets()
+            needsReload
+        }
     }
 
     fun importMixin(kind: MixinKind, uri: Uri) {
@@ -1255,11 +1453,13 @@ class AppController internal constructor(
     }
 
     override fun close() {
+        cancelConnectivityCheck(resetProxy = false)
         runCatching { client.close() }
         scope.cancel()
     }
 
     companion object {
+        private const val CONNECTIVITY_AUTO_DELAY_MS = 1_200L
         private const val MAX_PROFILE_BYTES = 16 * 1024 * 1024
         private const val MAX_MIXIN_BYTES = 2 * 1024 * 1024
         private const val MAX_BACKUP_BYTES = 64 * 1024 * 1024

@@ -21,6 +21,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import java.util.Locale
 import java.nio.file.Path
 
 /**
@@ -37,6 +38,7 @@ class LibboxClient internal constructor(
     private val reconnectDelaysMs: List<Long>,
     private val statusIntervalNanos: Long,
     logCapacity: Int,
+    private val processMarker: CoreProcessMarker = CoreProcessMarker(filesDir),
 ) : AutoCloseable {
     /** Android-facing constructor used by the debug shell and Phase 5 UI. */
     constructor(
@@ -95,6 +97,40 @@ class LibboxClient internal constructor(
     private val _lastError = MutableStateFlow<String?>(null)
     val lastError = _lastError.asStateFlow()
 
+    @Volatile
+    private var lastReloadRequestAtNanos: Long? = null
+
+    /**
+     * A command-stream disconnect caused by the core hot-reloading (or another
+     * expected IPC cancellation while :bg is still alive) is transient: the
+     * client reconnects on its own. Suppress it as a UI error, but only for
+     * gRPC/UDS Canceled / context canceled wording or a command stream ending
+     * with EOF while reloading / :bg is alive. Real startup, config or ruleset
+     * failures keep flowing through reportExternalError untouched.
+     */
+    private fun recordIpcStreamError(message: String) {
+        if (message.isBlank()) return
+        if (isExpectedTransientCancelation(message)) return
+        synchronized(stateLock) { _lastError.value = message }
+    }
+
+    private fun isExpectedTransientCancelation(message: String): Boolean {
+        if (!isTransientIpcCancelation(message)) return false
+        val reloadAt = lastReloadRequestAtNanos
+        val reloading = reloadAt != null &&
+            (System.nanoTime() - reloadAt) in 0..RELOAD_TRANSIENT_WINDOW_NANOS
+        val coreAlive = runCatching { processMarker.isRunning() }.getOrDefault(false)
+        return reloading || coreAlive
+    }
+
+    /** A normal status frame after reconnect clears only stale cancellation notices. */
+    private fun clearTransientIpcError() {
+        synchronized(stateLock) {
+            val current = _lastError.value ?: return
+            if (isTransientIpcCancelation(current)) _lastError.value = null
+        }
+    }
+
     private fun ifCurrent(generationAtRequest: Long, block: () -> Unit) {
         synchronized(stateLock) {
             if (shouldRun && generationAtRequest == generation) block()
@@ -109,7 +145,7 @@ class LibboxClient internal constructor(
         override fun onDisconnected(message: String) {
             ifCurrent(handlerGeneration) {
                 _connection.value = CoreConnectionState.DISCONNECTED
-                if (message.isNotBlank()) _lastError.value = message
+                if (message.isNotBlank()) recordIpcStreamError(message)
                 disconnectSignal?.complete(message.ifBlank { null })
             }
         }
@@ -156,7 +192,10 @@ class LibboxClient internal constructor(
         }
 
         override fun onStatus(status: CoreStatusSnapshot) {
-            ifCurrent(handlerGeneration) { _status.value = status }
+            ifCurrent(handlerGeneration) {
+                _status.value = status
+                clearTransientIpcError()
+            }
         }
 
         override fun onConnections(connections: List<ConnectionSnapshot>) {
@@ -231,12 +270,12 @@ class LibboxClient internal constructor(
                 bridge.connect()
                 attempt = 0
                 val reason = signal.await()
-                if (reason != null) ifCurrent(currentGeneration) { _lastError.value = reason }
+                if (reason != null) ifCurrent(currentGeneration) { recordIpcStreamError(reason) }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Throwable) {
                 ifCurrent(currentGeneration) {
-                    _lastError.value = error.message ?: error.javaClass.simpleName
+                    recordIpcStreamError(error.message ?: error.javaClass.simpleName)
                 }
             } finally {
                 synchronized(stateLock) {
@@ -302,6 +341,9 @@ class LibboxClient internal constructor(
 
     /** Rebuilds running_config.json in :bg and asks CommandServer to hot-switch it. */
     fun reloadCore() {
+        lastReloadRequestAtNanos = System.nanoTime()
+        // A fresh explicit reload supersedes an earlier transient cancellation notice.
+        clearTransientIpcError()
         scope.launch {
             try {
                 runtimeBridge.reloadCoreService()
@@ -436,8 +478,20 @@ class LibboxClient internal constructor(
     }
 
     companion object {
+        private const val RELOAD_TRANSIENT_WINDOW_NANOS: Long = 15_000_000_000L
         const val VPN_PERMISSION_REQUIRED: String = "VPN_PERMISSION_REQUIRED"
         const val DEFAULT_STATUS_INTERVAL_NANOS: Long = 1_000_000_000L
         val DEFAULT_RECONNECT_DELAYS_MS: List<Long> = listOf(250L, 500L, 1_000L, 2_000L, 4_000L)
+
+        internal fun isTransientIpcCancelation(message: String): Boolean {
+            val text = message.trim().lowercase(Locale.ROOT)
+            if (text.isEmpty()) return false
+            if ("context canceled" in text) return true
+            if ("rpc error" in text && ("code = canceled" in text || "code=canceled" in text)) return true
+            // During hot reload the core closes every CommandClient stream;
+            // libbox surfaces that as "<name> stream recv: EOF" on each stream.
+            if ("stream recv: eof" in text) return true
+            return text == "canceled" || text == "eof"
+        }
     }
 }

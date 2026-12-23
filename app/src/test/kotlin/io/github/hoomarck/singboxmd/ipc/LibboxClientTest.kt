@@ -5,6 +5,8 @@ import io.github.hoomarck.singboxmd.coresync.AppSettingsAstStore
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -15,6 +17,18 @@ import java.util.concurrent.atomic.AtomicInteger
 class LibboxClientTest {
     @get:Rule
     val temporaryFolder = TemporaryFolder()
+
+    private val liveBg = ProcessSnapshot(
+        commandLine = "io.github.hoomarck.singboxmd:bg",
+        startTicks = "123456",
+        bootId = "boot-1",
+    )
+
+    private class FakeProbe(var snapshot: ProcessSnapshot?) : ProcessProbe {
+        override fun inspect(pid: Int): ProcessSnapshot? = snapshot
+    }
+
+    private val canceledMessage = "status stream recv: rpc error: code = Canceled desc = context canceled"
 
     @Test
     fun client_publishesStateFlows_controlsCore_reconnects_andPersistsSelections() {
@@ -198,6 +212,205 @@ class LibboxClientTest {
         } finally {
             client.close()
         }
+    }
+
+    @Test
+    fun reloadCore_suppressesExpectedCanceledDisconnect_andNormalStatusKeepsLastErrorClear() {
+        val filesDir = temporaryFolder.newFolder("reload-canceled").toPath()
+        val runtime = FakeRuntimeBridge()
+        val factory = FakeBridgeFactory()
+        val client = LibboxClient(
+            filesDir = filesDir,
+            runtimeBridge = runtime,
+            commandFactory = factory,
+            reconnectDelaysMs = listOf(20L, 20L),
+            statusIntervalNanos = 1_000_000_000L,
+            logCapacity = 4,
+        )
+        try {
+            client.reloadCore()
+            await { runtime.reloadCount.get() == 1 }
+            client.connect()
+            await { factory.bridges.size == 1 && client.connection.value == CoreConnectionState.CONNECTED }
+
+            // :bg cancels the old command stream while hot-reloading config.
+            factory.bridges[0].simulateDisconnect(canceledMessage)
+            await { factory.bridges.size >= 2 && client.connection.value == CoreConnectionState.CONNECTED }
+            assertNull("expected hot-reload cancellation must not surface as a UI error", client.lastError.value)
+
+            // A second cancellation shortly after the reload request stays hidden too.
+            factory.bridges[1].simulateDisconnect(canceledMessage)
+            await { factory.bridges.size >= 3 && client.connection.value == CoreConnectionState.CONNECTED }
+            assertNull("repeated transient cancellation must not surface", client.lastError.value)
+
+            factory.bridges[2].handler.onStatus(CoreStatusSnapshot(memoryBytes = 2048L, trafficAvailable = true))
+            await { client.status.value.memoryBytes == 2048L }
+            assertNull("normal status frames keep the transient error cleared", client.lastError.value)
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
+    fun canceledDisconnect_whileCoreMarkerIsRunning_isSuppressedWithoutReloadRequest() {
+        val filesDir = temporaryFolder.newFolder("running-marker-canceled").toPath()
+        val marker = CoreProcessMarker(filesDir, FakeProbe(liveBg))
+        marker.markRunning(4321)
+        val runtime = FakeRuntimeBridge()
+        val factory = FakeBridgeFactory()
+        val client = LibboxClient(
+            filesDir = filesDir,
+            runtimeBridge = runtime,
+            commandFactory = factory,
+            reconnectDelaysMs = listOf(20L, 20L),
+            statusIntervalNanos = 1_000_000_000L,
+            logCapacity = 4,
+            processMarker = marker,
+        )
+        try {
+            client.connect()
+            await { factory.bridges.size == 1 && client.connection.value == CoreConnectionState.CONNECTED }
+
+            factory.bridges[0].simulateDisconnect(canceledMessage)
+            await { factory.bridges.size >= 2 && client.connection.value == CoreConnectionState.CONNECTED }
+            assertNull("running :bg means the canceled stream is an expected reconnect", client.lastError.value)
+            factory.bridges[1].handler.onStatus(CoreStatusSnapshot(memoryBytes = 512L, trafficAvailable = true))
+            await { client.status.value.memoryBytes == 512L }
+            assertNull(client.lastError.value)
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
+    fun transientCanceledError_outsideReloadAndStoppedCore_isReportedThenClearedByNormalStatus() {
+        val filesDir = temporaryFolder.newFolder("transient-visible").toPath()
+        val runtime = FakeRuntimeBridge()
+        val factory = FakeBridgeFactory()
+        val client = LibboxClient(
+            filesDir = filesDir,
+            runtimeBridge = runtime,
+            commandFactory = factory,
+            reconnectDelaysMs = listOf(20L, 20L),
+            statusIntervalNanos = 1_000_000_000L,
+            logCapacity = 4,
+        )
+        try {
+            client.connect()
+            await { factory.bridges.size == 1 && client.connection.value == CoreConnectionState.CONNECTED }
+
+            // Neither reloading nor marker-running: keep existing behavior.
+            factory.bridges[0].simulateDisconnect(canceledMessage)
+            await { client.lastError.value == canceledMessage }
+            await { factory.bridges.size >= 2 && client.connection.value == CoreConnectionState.CONNECTED }
+            assertEquals(canceledMessage, client.lastError.value)
+
+            // Reconnect alone does not wipe it; a normal status frame proves health.
+            factory.bridges[1].handler.onStatus(CoreStatusSnapshot(memoryBytes = 1024L, trafficAvailable = true))
+            await { client.lastError.value == null }
+            assertEquals(1024L, client.status.value.memoryBytes)
+
+            // Stream EOF from another CommandClient stream follows the same rules.
+            val streamEof = "connections stream recv: EOF"
+            factory.bridges[1].simulateDisconnect(streamEof)
+            await { client.lastError.value == streamEof }
+            await { factory.bridges.size >= 3 && client.connection.value == CoreConnectionState.CONNECTED }
+            assertEquals(streamEof, client.lastError.value)
+            factory.bridges[2].handler.onStatus(CoreStatusSnapshot(memoryBytes = 2048L, trafficAvailable = true))
+            await { client.lastError.value == null }
+            assertEquals(2048L, client.status.value.memoryBytes)
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
+    fun reloadCore_streamEofFromOtherCommandStreams_isAlsoSuppressed() {
+        val filesDir = temporaryFolder.newFolder("reload-eof").toPath()
+        val runtime = FakeRuntimeBridge()
+        val factory = FakeBridgeFactory()
+        val client = LibboxClient(
+            filesDir = filesDir,
+            runtimeBridge = runtime,
+            commandFactory = factory,
+            reconnectDelaysMs = listOf(20L, 20L),
+            statusIntervalNanos = 1_000_000_000L,
+            logCapacity = 4,
+        )
+        try {
+            client.connect()
+            await { factory.bridges.size == 1 && client.connection.value == CoreConnectionState.CONNECTED }
+            client.reloadCore()
+            await { runtime.reloadCount.get() == 1 }
+
+            factory.bridges[0].simulateDisconnect("connections stream recv: EOF")
+            await { factory.bridges.size >= 2 && client.connection.value == CoreConnectionState.CONNECTED }
+            assertNull("stream EOF during hot reload must not surface as a UI error", client.lastError.value)
+            factory.bridges[1].handler.onStatus(CoreStatusSnapshot(memoryBytes = 777L, trafficAvailable = true))
+            await { client.status.value.memoryBytes == 777L }
+            assertNull(client.lastError.value)
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
+    fun realFailures_areNeverMaskedByTransientCancelationHandling() {
+        val filesDir = temporaryFolder.newFolder("real-failures").toPath()
+        val marker = CoreProcessMarker(filesDir, FakeProbe(liveBg))
+        marker.markRunning(4321)
+        val runtime = FakeRuntimeBridge()
+        val factory = FakeBridgeFactory()
+        val client = LibboxClient(
+            filesDir = filesDir,
+            runtimeBridge = runtime,
+            commandFactory = factory,
+            reconnectDelaysMs = listOf(20L, 20L),
+            statusIntervalNanos = 1_000_000_000L,
+            logCapacity = 4,
+            processMarker = marker,
+        )
+        try {
+            client.connect()
+            await { factory.bridges.size == 1 && client.connection.value == CoreConnectionState.CONNECTED }
+            val realFailure = "缺少 2 个本地规则集：a.srs、b.srs。请前往「设置 → 规则集管理」补齐后重试。"
+            client.reportExternalError(realFailure)
+            assertEquals(realFailure, client.lastError.value)
+
+            factory.bridges[0].handler.onStatus(CoreStatusSnapshot(memoryBytes = 4096L, trafficAvailable = true))
+            await { client.status.value.memoryBytes == 4096L }
+            assertEquals("normal status frame must not clear real failures", realFailure, client.lastError.value)
+
+            client.reloadCore()
+            await { runtime.reloadCount.get() == 1 }
+            assertEquals("reloadCore must not clear real failures", realFailure, client.lastError.value)
+
+            val realDisconnect = "CommandServer socket closed"
+            factory.bridges[0].simulateDisconnect(realDisconnect)
+            await { factory.bridges.size >= 2 && client.connection.value == CoreConnectionState.CONNECTED }
+            await { client.lastError.value == realDisconnect }
+            factory.bridges[1].handler.onStatus(CoreStatusSnapshot(memoryBytes = 8192L, trafficAvailable = true))
+            await { client.status.value.memoryBytes == 8192L }
+            assertEquals("non-cancellation disconnect errors stay visible", realDisconnect, client.lastError.value)
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
+    fun transientCancelationClassifier_matchesOnlyExpectedGrpcCanceledWording() {
+        assertTrue(LibboxClient.isTransientIpcCancelation(canceledMessage))
+        assertTrue(LibboxClient.isTransientIpcCancelation("context canceled"))
+        assertTrue(LibboxClient.isTransientIpcCancelation("rpc error: code = Canceled desc = stream closed"))
+        assertTrue(LibboxClient.isTransientIpcCancelation("  CANCELED "))
+        assertTrue(LibboxClient.isTransientIpcCancelation("connections stream recv: EOF"))
+        assertTrue(LibboxClient.isTransientIpcCancelation("status stream recv: EOF"))
+        assertTrue(LibboxClient.isTransientIpcCancelation("EOF"))
+        assertFalse(LibboxClient.isTransientIpcCancelation(""))
+        assertFalse(LibboxClient.isTransientIpcCancelation("CommandServer socket closed"))
+        assertFalse(LibboxClient.isTransientIpcCancelation("unexpected EOF while parsing config"))
+        assertFalse(LibboxClient.isTransientIpcCancelation("VpnService.Builder.establish() returned null"))
+        assertFalse(LibboxClient.isTransientIpcCancelation("没有可用的订阅配置，请先导入订阅或 config.json"))
     }
 
     private fun await(timeoutMs: Long = 4_000L, condition: () -> Boolean) {

@@ -4,9 +4,12 @@ import android.Manifest
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.pm.PackageManager
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.verticalScroll
@@ -16,20 +19,32 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.windowInsetsTopHeight
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -56,21 +71,30 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.hoomarck.singboxmd.R
@@ -78,11 +102,13 @@ import io.github.hoomarck.singboxmd.coreconfig.ProfileItem
 import io.github.hoomarck.singboxmd.ipc.OutboundGroupSnapshot
 import io.github.hoomarck.singboxmd.ipc.OutboundItemSnapshot
 import io.github.hoomarck.singboxmd.ui.AppController
+import io.github.hoomarck.singboxmd.ui.MixinEditorValidator
 import io.github.hoomarck.singboxmd.ui.MixinKind
+import io.github.hoomarck.singboxmd.ui.MixinValidationStatus
 import io.github.hoomarck.singboxmd.ui.components.AppCard
 import io.github.hoomarck.singboxmd.ui.components.EmptyState
 import io.github.hoomarck.singboxmd.ui.components.ExpressiveSplitButton
-import io.github.hoomarck.singboxmd.ui.components.JsonSyntaxText
+import io.github.hoomarck.singboxmd.ui.components.JsoncVisualTransformation
 import io.github.hoomarck.singboxmd.ui.components.PageHeading
 import io.github.hoomarck.singboxmd.ui.components.QrScannerDialog
 import io.github.hoomarck.singboxmd.ui.components.ReloadBanner
@@ -97,6 +123,8 @@ import io.github.hoomarck.singboxmd.ui.format.latencyBucket
 import io.github.hoomarck.singboxmd.ui.format.trafficSummary
 import io.github.hoomarck.singboxmd.ui.orderOutboundGroups
 import io.github.hoomarck.singboxmd.ui.theme.Spacing
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.util.Locale
 
 private const val SORT_DEFAULT = 0
@@ -128,7 +156,7 @@ fun SubscriptionsScreen(
     var drawerOpen by remember { mutableStateOf(false) }
     var importSheetOpen by remember { mutableStateOf(false) }
     var qrOpen by remember { mutableStateOf(false) }
-    var mixinViewer by remember { mutableStateOf<MixinKind?>(null) }
+    var mixinEditor by remember { mutableStateOf<MixinKind?>(null) }
     var pendingDelete by remember { mutableStateOf<ProfileItem?>(null) }
     var pendingMixinImport by remember { mutableStateOf<MixinKind?>(null) }
     var selectedGroupTag by rememberSaveable { mutableStateOf<String?>(null) }
@@ -266,7 +294,7 @@ fun SubscriptionsScreen(
                         },
                         onEnabledChange = { controller.setMixinEnabled(kind, it) },
                         onImport = { openMixinImport(kind) },
-                        onView = { mixinViewer = kind },
+                        onEdit = { mixinEditor = kind },
                     )
                 }
             } else {
@@ -405,7 +433,7 @@ fun SubscriptionsScreen(
                 },
                 onViewMixin = { kind ->
                     drawerOpen = false
-                    mixinViewer = kind
+                    mixinEditor = kind
                 },
             )
         }
@@ -452,8 +480,8 @@ fun SubscriptionsScreen(
         )
     }
 
-    mixinViewer?.let { kind ->
-        MixinViewerDialog(controller = controller, kind = kind, onDismiss = { mixinViewer = null })
+    mixinEditor?.let { kind ->
+        MixinEditorDialog(controller = controller, kind = kind, onDismiss = { mixinEditor = null })
     }
 
     pendingDelete?.let { target ->
@@ -641,7 +669,7 @@ private fun MixinCard(
     enabled: Boolean,
     onEnabledChange: (Boolean) -> Unit,
     onImport: () -> Unit,
-    onView: () -> Unit,
+    onEdit: () -> Unit,
 ) {
     val title = stringResource(
         if (kind == MixinKind.PRE) R.string.mixin_pre_title else R.string.mixin_post_title,
@@ -681,8 +709,8 @@ private fun MixinCard(
                     Spacer(Modifier.width(Spacing.xs))
                     Text(stringResource(R.string.action_import_file))
                 }
-                TextButton(onClick = onView, modifier = Modifier.heightIn(min = 48.dp)) {
-                    Text(stringResource(R.string.action_view_readonly))
+                TextButton(onClick = onEdit, modifier = Modifier.heightIn(min = 48.dp)) {
+                    Text(stringResource(R.string.action_edit))
                 }
             }
         }
@@ -1034,7 +1062,7 @@ private fun SubscriptionDrawer(
                     TextButton(
                         onClick = { onViewMixin(kind) },
                         modifier = Modifier.heightIn(min = 48.dp),
-                    ) { Text(stringResource(R.string.action_view)) }
+                    ) { Text(stringResource(R.string.action_edit)) }
                     Switch(
                         checked = enabled,
                         onCheckedChange = { controller.setMixinEnabled(kind, it) },
@@ -1125,57 +1153,513 @@ private fun ImportOption(
     }
 }
 
+private const val MIXIN_VALIDATION_DEBOUNCE_MS = 300L
+private val MIXIN_EDITOR_MAX_WIDTH = 840.dp
+
+private data class ValidatedMixinText(
+    val text: String,
+    val result: io.github.hoomarck.singboxmd.ui.MixinValidationResult,
+)
+
+private data class MixinSaveFeedback(
+    val savedText: String,
+    val needsReload: Boolean,
+    val notEnabled: Boolean,
+)
+
+/**
+ * Full-screen safe Mixin editor. Edits happen on a local copy; nothing touches
+ * disk until the user saves a text that passed MixinMerger.parse in
+ * :core-config, and AppController.saveMixin validates again before the atomic
+ * write. The Mixin toggle is never changed here.
+ */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class, ExperimentalFoundationApi::class)
 @Composable
-private fun MixinViewerDialog(
+private fun MixinEditorDialog(
     controller: AppController,
     kind: MixinKind,
     onDismiss: () -> Unit,
 ) {
-    var text by remember(kind) { mutableStateOf<String?>(null) }
-    LaunchedEffect(kind) { text = controller.readMixin(kind) }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = {
-            Column {
-                Text(stringResource(R.string.mixin_viewer_title))
-                Text(
-                    text = kind.fileName,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+    val colorScheme = MaterialTheme.colorScheme
+    val darkSurface = colorScheme.surface.luminance() < 0.5f
+    val shared by controller.shared.collectAsStateWithLifecycle()
+    val enabled = when (kind) {
+        MixinKind.PRE -> shared.enablePreMixin
+        MixinKind.POST -> shared.enablePostMixin
+    }
+    val scope = rememberCoroutineScope()
+    var originalText by remember(kind) { mutableStateOf<String?>(null) }
+    var text by remember(kind) { mutableStateOf("") }
+    var validation by remember(kind) { mutableStateOf<ValidatedMixinText?>(null) }
+    var validating by remember(kind) { mutableStateOf(false) }
+    var saving by remember(kind) { mutableStateOf(false) }
+    var saveError by remember(kind) { mutableStateOf<String?>(null) }
+    var saveFeedback by remember(kind) { mutableStateOf<MixinSaveFeedback?>(null) }
+    var reloadRequested by remember(kind) { mutableStateOf(false) }
+    var showDiscardDialog by remember(kind) { mutableStateOf(false) }
+    var showFormatConfirm by remember(kind) { mutableStateOf(false) }
+
+    LaunchedEffect(kind) {
+        val loaded = controller.readMixin(kind)
+        originalText = loaded
+        text = loaded
+        validation = ValidatedMixinText(
+            text = loaded,
+            result = MixinEditorValidator.validate(loaded, kind.fileName),
+        )
+        validating = false
+        saving = false
+        saveError = null
+        saveFeedback = null
+        reloadRequested = false
+    }
+    // Debounced live validation (~300 ms). Save stays disabled while the
+    // current text has not been validated or is invalid.
+    LaunchedEffect(text) {
+        if (originalText == null) return@LaunchedEffect
+        if (validation?.text == text) {
+            validating = false
+            return@LaunchedEffect
+        }
+        validating = true
+        delay(MIXIN_VALIDATION_DEBOUNCE_MS)
+        validation = ValidatedMixinText(
+            text = text,
+            result = MixinEditorValidator.validate(text, kind.fileName),
+        )
+        validating = false
+    }
+
+    val isDirty = originalText != null && text != originalText
+    val currentValidation = validation?.takeIf { it.text == text }?.result
+    val canSave = isDirty && !saving && !validating && currentValidation?.isValid == true
+    val canFormat = !saving && !validating && currentValidation?.isValid == true && text.isNotBlank()
+    val requestClose: () -> Unit = {
+        if (isDirty) showDiscardDialog = true else onDismiss()
+    }
+    BackHandler(enabled = isDirty) { showDiscardDialog = true }
+
+    val formatNow: () -> Unit = {
+        val formatted = runCatching { MixinEditorValidator.format(text, kind.fileName) }.getOrNull()
+        if (formatted != null && formatted != text) {
+            text = formatted
+            saveError = null
+            saveFeedback = null
+            reloadRequested = false
+        }
+    }
+    val submitSave: () -> Unit = {
+        val validated = validation
+        if (!saving && originalText != null && isDirty && !validating &&
+            validated != null && validated.text == text && validated.result.isValid
+        ) {
+            saving = true
+            saveError = null
+            val contentToSave = text
+            scope.launch {
+                val result = controller.saveMixin(kind, contentToSave)
+                saving = false
+                result.fold(
+                    onSuccess = { needsReload ->
+                        originalText = contentToSave
+                        saveFeedback = MixinSaveFeedback(
+                            savedText = contentToSave,
+                            needsReload = needsReload,
+                            notEnabled = contentToSave.isNotBlank() && !enabled,
+                        )
+                        reloadRequested = false
+                    },
+                    onFailure = { error ->
+                        saveError = error.message?.takeIf { it.isNotBlank() } ?: "Invalid Mixin JSONC"
+                    },
                 )
             }
-        },
-        text = {
-            val content = text
-            when {
-                content == null -> Box(
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 140.dp),
-                    contentAlignment = Alignment.Center,
-                ) { LoadingIndicator() }
+        }
+    }
 
-                content.isBlank() -> Text(
-                    text = stringResource(R.string.mixin_viewer_empty),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-
-                else -> Surface(
-                    shape = MaterialTheme.shapes.large,
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    modifier = Modifier.fillMaxWidth(),
+    Dialog(
+        onDismissRequest = requestClose,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+        ),
+    ) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            Surface(
+                modifier = Modifier.fillMaxSize(),
+                color = colorScheme.surface,
+                contentColor = colorScheme.onSurface,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .windowInsetsPadding(
+                            WindowInsets.safeDrawing.only(
+                                WindowInsetsSides.Top + WindowInsetsSides.Horizontal,
+                            ),
+                        )
+                        .navigationBarsPadding()
+                        .imePadding(),
+                    contentAlignment = Alignment.TopCenter,
                 ) {
-                    JsonSyntaxText(
-                        source = content,
+                    Column(
                         modifier = Modifier
+                            .fillMaxHeight()
+                            .widthIn(max = MIXIN_EDITOR_MAX_WIDTH)
                             .fillMaxWidth()
-                            .heightIn(min = 140.dp, max = 360.dp)
-                            .padding(Spacing.sm),
-                    )
+                            .padding(start = Spacing.md, end = Spacing.md, top = Spacing.xs, bottom = Spacing.xs),
+                        verticalArrangement = Arrangement.spacedBy(Spacing.xs),
+                    ) {
+                        // Header: back, title/file, explicit dirty pill and Save.
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            IconButton(onClick = requestClose, modifier = Modifier.size(48.dp)) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_arrow_back),
+                                    contentDescription = stringResource(R.string.action_back),
+                                    tint = colorScheme.onSurface,
+                                )
+                            }
+                            Column(
+                                modifier = Modifier.weight(1f).padding(horizontal = Spacing.xs),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.mixin_editor_title),
+                                    style = MaterialTheme.typography.titleLarge,
+                                    color = colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
+                                ) {
+                                    Text(
+                                        text = kind.fileName,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = colorScheme.onSurfaceVariant,
+                                    )
+                                    if (isDirty) {
+                                        SmallStatusPill(
+                                            text = stringResource(R.string.mixin_editor_unsaved),
+                                            containerColor = colorScheme.tertiaryContainer,
+                                            contentColor = colorScheme.onTertiaryContainer,
+                                        )
+                                    }
+                                }
+                            }
+                            Button(
+                                onClick = submitSave,
+                                enabled = canSave,
+                                modifier = Modifier.heightIn(min = 48.dp),
+                            ) {
+                                Text(
+                                    stringResource(
+                                        if (saving) R.string.mixin_editor_saving else R.string.mixin_editor_save,
+                                    ),
+                                )
+                            }
+                        }
+
+                        // Toolbar: pretty print (with comment-removal guard) and revert.
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
+                        ) {
+                            FilledTonalButton(
+                                onClick = {
+                                    if (MixinEditorValidator.hasComments(text)) {
+                                        showFormatConfirm = true
+                                    } else {
+                                        formatNow()
+                                    }
+                                },
+                                enabled = canFormat,
+                                modifier = Modifier.heightIn(min = 48.dp),
+                                contentPadding = PaddingValues(horizontal = Spacing.md, vertical = Spacing.xs),
+                            ) {
+                                Text(stringResource(R.string.mixin_editor_format))
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    originalText?.let { text = it }
+                                    saveError = null
+                                    saveFeedback = null
+                                    reloadRequested = false
+                                },
+                                enabled = isDirty && !saving,
+                                modifier = Modifier.heightIn(min = 48.dp),
+                                contentPadding = PaddingValues(horizontal = Spacing.md, vertical = Spacing.xs),
+                            ) {
+                                Text(stringResource(R.string.mixin_editor_revert))
+                            }
+                        }
+
+                        // Live validation status bar.
+                        val statusText: String
+                        val statusContainer: androidx.compose.ui.graphics.Color
+                        val statusContent: androidx.compose.ui.graphics.Color
+                        if (currentValidation == null) {
+                            statusText = stringResource(R.string.mixin_editor_status_checking)
+                            statusContainer = colorScheme.surfaceContainerHigh
+                            statusContent = colorScheme.onSurfaceVariant
+                        } else {
+                            when (currentValidation.status) {
+                                MixinValidationStatus.INVALID -> {
+                                    statusText = currentValidation.errorMessage
+                                        ?: stringResource(R.string.mixin_editor_save_failed, kind.fileName)
+                                    statusContainer = colorScheme.errorContainer
+                                    statusContent = colorScheme.onErrorContainer
+                                }
+
+                                MixinValidationStatus.BLANK -> {
+                                    statusText = stringResource(R.string.mixin_editor_status_blank)
+                                    statusContainer = colorScheme.surfaceContainerHigh
+                                    statusContent = colorScheme.onSurfaceVariant
+                                }
+
+                                MixinValidationStatus.VALID -> {
+                                    statusText = stringResource(
+                                        R.string.mixin_editor_status_valid,
+                                        currentValidation.topLevelKeys,
+                                    )
+                                    statusContainer = colorScheme.secondaryContainer
+                                    statusContent = colorScheme.onSecondaryContainer
+                                }
+                            }
+                        }
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = MaterialTheme.shapes.large,
+                            color = statusContainer,
+                            contentColor = statusContent,
+                        ) {
+                            Text(
+                                text = statusText,
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.padding(horizontal = Spacing.sm, vertical = Spacing.xs),
+                                maxLines = 4,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+
+                        // Inline save error / save result and optional reload action.
+                        val errorText = saveError
+                        if (errorText != null) {
+                            Surface(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = MaterialTheme.shapes.large,
+                                color = colorScheme.errorContainer,
+                                contentColor = colorScheme.onErrorContainer,
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.mixin_editor_save_failed, errorText),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    modifier = Modifier.padding(horizontal = Spacing.sm, vertical = Spacing.xs),
+                                )
+                            }
+                        }
+                        val feedback = saveFeedback
+                        if (feedback != null) {
+                            when {
+                                reloadRequested -> Surface(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = MaterialTheme.shapes.large,
+                                    color = colorScheme.tertiaryContainer,
+                                    contentColor = colorScheme.onTertiaryContainer,
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.mixin_editor_reload_requested),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        modifier = Modifier.padding(horizontal = Spacing.sm, vertical = Spacing.xs),
+                                    )
+                                }
+
+                                feedback.needsReload -> Surface(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = MaterialTheme.shapes.large,
+                                    color = colorScheme.tertiaryContainer,
+                                    contentColor = colorScheme.onTertiaryContainer,
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(start = Spacing.sm, end = Spacing.xs, top = Spacing.xs, bottom = Spacing.xs),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
+                                    ) {
+                                        Text(
+                                            text = stringResource(R.string.mixin_editor_reload_needed),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        Button(
+                                            onClick = {
+                                                controller.reloadCore()
+                                                reloadRequested = true
+                                            },
+                                            modifier = Modifier.heightIn(min = 48.dp),
+                                        ) {
+                                            Text(stringResource(R.string.mixin_editor_reload_now))
+                                        }
+                                    }
+                                }
+
+                                feedback.notEnabled -> Surface(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = MaterialTheme.shapes.large,
+                                    color = colorScheme.secondaryContainer,
+                                    contentColor = colorScheme.onSecondaryContainer,
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.mixin_editor_not_enabled_hint),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        modifier = Modifier.padding(horizontal = Spacing.sm, vertical = Spacing.xs),
+                                    )
+                                }
+
+                                else -> Surface(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = MaterialTheme.shapes.large,
+                                    color = colorScheme.surfaceContainerHigh,
+                                    contentColor = colorScheme.onSurfaceVariant,
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.mixin_editor_saved),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        modifier = Modifier.padding(horizontal = Spacing.sm, vertical = Spacing.xs),
+                                    )
+                                }
+                            }
+                        }
+
+                        // Editor fills the remaining height; BasicTextField scrolls
+                        // large documents internally and highlights JSONC live.
+                        if (originalText == null) {
+                            Box(
+                                modifier = Modifier.fillMaxWidth().weight(1f),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                LoadingIndicator()
+                            }
+                        } else {
+                            val editorTextStyle = TextStyle(
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 13.sp,
+                                lineHeight = 20.sp,
+                                color = colorScheme.onSurface,
+                            )
+                            Surface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .weight(1f)
+                                    .heightIn(min = 120.dp),
+                                shape = MaterialTheme.shapes.large,
+                                color = colorScheme.surfaceContainerLowest,
+                                contentColor = colorScheme.onSurface,
+                            ) {
+                                BasicTextField(
+                                    value = text,
+                                    onValueChange = { updated ->
+                                        if (!saving) {
+                                            text = updated
+                                            saveError = null
+                                            val feedbackSavedText = saveFeedback?.savedText
+                                            if (feedbackSavedText != null && feedbackSavedText != updated) {
+                                                saveFeedback = null
+                                                reloadRequested = false
+                                            }
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxSize(),
+                                    enabled = !saving,
+                                    textStyle = editorTextStyle,
+                                    keyboardOptions = KeyboardOptions(
+                                        autoCorrectEnabled = false,
+                                        capitalization = KeyboardCapitalization.None,
+                                    ),
+                                    cursorBrush = SolidColor(colorScheme.primary),
+                                    visualTransformation = remember(colorScheme) {
+                                        JsoncVisualTransformation(colorScheme)
+                                    },
+                                    decorationBox = { innerTextField ->
+                                        Box(
+                                            modifier = Modifier.fillMaxSize().padding(Spacing.sm),
+                                        ) {
+                                            if (text.isEmpty()) {
+                                                Text(
+                                                    text = stringResource(R.string.mixin_editor_placeholder),
+                                                    style = editorTextStyle,
+                                                    color = colorScheme.onSurfaceVariant,
+                                                )
+                                            }
+                                            innerTextField()
+                                        }
+                                    },
+                                )
+                            }
+                        }
+                    }
                 }
             }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) { Text(stringResource(R.string.action_close)) }
-        },
-    )
+            // The full-screen Dialog cannot reach its own Window from content;
+            // system status-bar icons stay light. Paint the status-bar strip
+            // with the primary role in light themes so those icons keep
+            // contrast (dark themes already have light icons on a dark surface).
+            if (!darkSurface) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .windowInsetsTopHeight(WindowInsets.statusBars)
+                        .background(colorScheme.primary),
+                )
+            }
+
+            if (showDiscardDialog) {
+                AlertDialog(
+                    onDismissRequest = { showDiscardDialog = false },
+                    title = { Text(stringResource(R.string.mixin_editor_discard_title)) },
+                    text = { Text(stringResource(R.string.mixin_editor_discard_message)) },
+                    confirmButton = {
+                        TextButton(
+                            onClick = {
+                                showDiscardDialog = false
+                                onDismiss()
+                            },
+                        ) { Text(stringResource(R.string.mixin_editor_discard)) }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { showDiscardDialog = false }) {
+                            Text(stringResource(R.string.mixin_editor_continue))
+                        }
+                    },
+                )
+            }
+
+            if (showFormatConfirm) {
+                AlertDialog(
+                    onDismissRequest = { showFormatConfirm = false },
+                    title = { Text(stringResource(R.string.mixin_editor_format_confirm_title)) },
+                    text = { Text(stringResource(R.string.mixin_editor_format_confirm_message)) },
+                    confirmButton = {
+                        TextButton(
+                            onClick = {
+                                showFormatConfirm = false
+                                formatNow()
+                            },
+                        ) { Text(stringResource(R.string.mixin_editor_format_confirm_action)) }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { showFormatConfirm = false }) {
+                            Text(stringResource(R.string.action_cancel))
+                        }
+                    },
+                )
+            }
+        }
+    }
 }

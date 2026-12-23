@@ -1,12 +1,14 @@
 package io.github.hoomarck.singboxmd.bg
 
 import android.app.Service
+import android.content.ComponentName
 import android.content.Intent
 import android.net.VpnService
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.service.quicksettings.TileService
 import android.util.Log
 import androidx.core.content.ContextCompat
 import io.github.hoomarck.singboxmd.coresync.AndroidSettingsStore
@@ -146,6 +148,7 @@ class SingboxMdVpnService : VpnService(), CommandServerHandler {
         coreStarted = true
         processMarker.markRunning(android.os.Process.myPid())
         if (destroyed) processMarker.clear()
+        requestTileRefresh()
         notification.showConnected()
         notification.startRateObservation()
     }
@@ -172,6 +175,22 @@ class SingboxMdVpnService : VpnService(), CommandServerHandler {
         if (destroyed) runCatching { monitor.close() } else monitor.stop()
         closeTun()
         if (stopService) stopSelf()
+        requestTileRefresh()
+    }
+
+    /**
+     * Ask the system to re-run the main-process tile's onStartListening(). Uses
+     * the class name as a string so :bg keeps zero UI/tile imports.
+     */
+    private fun requestTileRefresh() {
+        try {
+            TileService.requestListeningState(
+                this,
+                ComponentName(packageName, "io.github.hoomarck.singboxmd.tile.SingboxMdTileService"),
+            )
+        } catch (error: Throwable) {
+            Log.w(TAG, "Unable to request Quick Settings tile refresh", error)
+        }
     }
 
     private fun closeTun() {
@@ -201,6 +220,7 @@ class SingboxMdVpnService : VpnService(), CommandServerHandler {
         coreStarted = false
         processMarker.clear()
         closeTun()
+        requestTileRefresh()
         enqueueStop()
         super.onRevoke()
     }

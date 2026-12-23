@@ -15,8 +15,17 @@ import io.github.hoomarck.singboxmd.ipc.LibboxClient
 import io.github.hoomarck.singboxmd.ipc.ProcessInfoSnapshot
 import io.github.hoomarck.singboxmd.ipc.ProcessProbe
 import io.github.hoomarck.singboxmd.ipc.ProcessSnapshot
+import io.github.hoomarck.singboxmd.net.ChannelIpResult
+import io.github.hoomarck.singboxmd.net.ConnectivityChecker
+import io.github.hoomarck.singboxmd.net.ConnectivityResult
+import io.github.hoomarck.singboxmd.net.ExitIpInfo
+import io.github.hoomarck.singboxmd.net.ProxyProbeStatus
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -199,6 +208,211 @@ class AppControllerTest {
     }
 
     @Test
+    fun connectivityMaskedDefaultsTrue_andToggles() {
+        val files = temporaryFolder.newFolder("conn-mask").toPath()
+        val controller = newController(files, CoreProcessMarker(files, FakeProbe(liveBg)), newClient(files, FakeBridgeFactory()))
+        try {
+            assertNull(controller.connectivityResult.value)
+            assertFalse(controller.connectivityChecking.value)
+            assertTrue(controller.connectivityIpMasked.value)
+            controller.toggleConnectivityIpMasked()
+            assertFalse(controller.connectivityIpMasked.value)
+            controller.setConnectivityIpMasked(true)
+            assertTrue(controller.connectivityIpMasked.value)
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test
+    fun connectivityCheck_ignoresDuplicateClicksWhileInFlight() {
+        val files = temporaryFolder.newFolder("conn-duplicate").toPath()
+        val marker = CoreProcessMarker(files, FakeProbe(liveBg))
+        val gate = CompletableDeferred<ConnectivityResult>()
+        val calls = AtomicInteger()
+        val checker = ConnectivityChecker { coreRunning ->
+            calls.incrementAndGet()
+            assertFalse("marker is not running, so coreRunning must be false", coreRunning)
+            gate.await()
+        }
+        val controller = newController(
+            files,
+            marker,
+            newClient(files, FakeBridgeFactory()),
+            connectivityChecker = checker,
+        )
+        try {
+            controller.checkConnectivity()
+            await { calls.get() == 1 && controller.connectivityChecking.value }
+            controller.checkConnectivity()
+            controller.checkConnectivity()
+            assertEquals(1, calls.get())
+
+            val expected = sampleConnectivity(ProxyProbeStatus.CORE_STOPPED)
+            gate.complete(expected)
+            await { !controller.connectivityChecking.value && controller.connectivityResult.value == expected }
+            assertEquals(expected, controller.connectivityResult.value)
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test
+    fun stopCore_cancelsInFlightCheck_andResetsProxySidePreservingDirect() {
+        val files = temporaryFolder.newFolder("conn-stop-reset").toPath()
+        val marker = CoreProcessMarker(files, FakeProbe(liveBg))
+        marker.markRunning(4321)
+        val firstResult = sampleConnectivity(ProxyProbeStatus.AVAILABLE)
+        val gate = CompletableDeferred<ConnectivityResult>()
+        var callCount = 0
+        var cancelled = false
+        val checker = ConnectivityChecker { _ ->
+            callCount++
+            if (callCount == 1) {
+                firstResult
+            } else {
+                try {
+                    gate.await()
+                } catch (cancel: CancellationException) {
+                    cancelled = true
+                    throw cancel
+                }
+            }
+        }
+        val controller = newController(
+            files,
+            marker,
+            newClient(files, FakeBridgeFactory()),
+            connectivityChecker = checker,
+        )
+        try {
+            controller.checkConnectivity()
+            await { controller.connectivityResult.value == firstResult }
+
+            controller.checkConnectivity()
+            await { controller.connectivityChecking.value }
+            controller.stopCore()
+            await {
+                !controller.connectivityChecking.value &&
+                    controller.connectivityResult.value?.proxyStatus == ProxyProbeStatus.CORE_STOPPED
+            }
+            await { cancelled }
+            val reset = controller.connectivityResult.value!!
+            assertEquals(ChannelIpResult.EMPTY, reset.proxy)
+            assertEquals(firstResult.direct, reset.direct)
+            assertEquals(-1L, reset.googleMs)
+            assertEquals(-1L, reset.githubMs)
+            assertEquals(-1L, reset.cloudflareMs)
+
+            // Releasing the cancelled probe late must not resurrect stale proxy data.
+            gate.complete(firstResult)
+            Thread.sleep(50L)
+            assertEquals(ProxyProbeStatus.CORE_STOPPED, controller.connectivityResult.value?.proxyStatus)
+            assertEquals(ChannelIpResult.EMPTY, controller.connectivityResult.value?.proxy)
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test
+    fun revokeAbandonResetsProxyResult_withoutExtraVpnConsentProbe() {
+        val files = temporaryFolder.newFolder("conn-revoke-reset").toPath()
+        val marker = CoreProcessMarker(files, FakeProbe(liveBg))
+        marker.markRunning(4321)
+        val result = sampleConnectivity(ProxyProbeStatus.AVAILABLE)
+        val runtime = FakeRuntimeBridge()
+        val controller = newController(
+            files,
+            marker,
+            newClient(files, FakeBridgeFactory(), runtime),
+            connectivityChecker = ConnectivityChecker { result },
+        )
+        try {
+            controller.checkConnectivity()
+            await { controller.connectivityResult.value == result }
+
+            marker.clear()
+            controller.onForeground()
+            await {
+                controller.connectivityResult.value?.proxyStatus == ProxyProbeStatus.CORE_STOPPED
+            }
+            val reset = controller.connectivityResult.value!!
+            assertEquals(ChannelIpResult.EMPTY, reset.proxy)
+            assertEquals(result.direct, reset.direct)
+            assertEquals(0, runtime.vpnConsentIntentCalls.get())
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test
+    fun autoConnectivityCheck_runsOnceAfterConnectedWhileForeground() {
+        val files = temporaryFolder.newFolder("conn-auto").toPath()
+        val marker = CoreProcessMarker(files, FakeProbe(liveBg))
+        marker.markRunning(4321)
+        val calls = AtomicInteger()
+        val result = sampleConnectivity(ProxyProbeStatus.CORE_STOPPED)
+        val controller = newController(
+            files,
+            marker,
+            newClient(files, FakeBridgeFactory()),
+            runBackgroundInit = true,
+            connectivityChecker = ConnectivityChecker {
+                calls.incrementAndGet()
+                result
+            },
+            connectivityAutoDelayMs = 40L,
+        )
+        try {
+            controller.onForeground()
+            await { calls.get() == 1 && controller.connectivityResult.value == result }
+            Thread.sleep(150L)
+            assertEquals("auto check must not poll repeatedly", 1, calls.get())
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test
+    fun enableLocalProxyAndReload_persistsReloadsAndRechecksOnce() {
+        val files = temporaryFolder.newFolder("conn-enable-proxy").toPath()
+        val marker = CoreProcessMarker(files, FakeProbe(liveBg))
+        marker.markRunning(4321)
+        val calls = AtomicInteger()
+        val runtime = FakeRuntimeBridge()
+        val controller = newController(
+            files,
+            marker,
+            newClient(files, FakeBridgeFactory(), runtime),
+            runBackgroundInit = true,
+            connectivityChecker = ConnectivityChecker {
+                calls.incrementAndGet()
+                sampleConnectivity(ProxyProbeStatus.AVAILABLE)
+            },
+            connectivityAutoDelayMs = 60_000L,
+        )
+        try {
+            controller.onForeground()
+            Files.write(
+                files.resolve("running_config.json"),
+                """{"inbounds":[{"type":"mixed","listen":"127.0.0.1","listen_port":7890}]}"""
+                    .toByteArray(Charsets.UTF_8),
+            )
+            assertFalse(controller.android.value.localProxyEnabled)
+            controller.enableLocalProxyAndReload()
+            assertTrue(controller.android.value.localProxyEnabled)
+            await {
+                AndroidSettingsStore(files).load().localProxyEnabled &&
+                    runtime.reloadCalls.get() == 1
+            }
+            await(timeoutMs = 4_000L) { calls.get() == 1 }
+            assertEquals(1, calls.get())
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test
     fun saveWebDav_persistsInAndroidSettings_andReloadsIntoFreshController() {
         val files = temporaryFolder.newFolder("webdav-controller").toPath()
         val marker = CoreProcessMarker(files, FakeProbe(liveBg))
@@ -292,17 +506,170 @@ class AppControllerTest {
         }
     }
 
+    @Test
+    fun saveMixin_rejectsInvalidJsoncAndOversizeWithoutTouchingDisk() {
+        runBlocking {
+            val files = temporaryFolder.newFolder("save-mixin-invalid").toPath()
+            val marker = CoreProcessMarker(files, FakeProbe(liveBg))
+            val controller = newController(files, marker, newClient(files, FakeBridgeFactory()))
+            try {
+                val original = "{\n  // disk baseline\n  \"outbounds\": []\n}\n"
+                Files.write(files.resolve("mixin_pre.json"), original.toByteArray(Charsets.UTF_8))
+
+                val syntax = controller.saveMixin(MixinKind.PRE, "{\"outbounds\": [}")
+                assertTrue("malformed JSONC must fail validation", syntax.isFailure)
+                assertTrue(syntax.exceptionOrNull()?.message?.isNotBlank() == true)
+                assertEquals(
+                    original,
+                    Files.readAllBytes(files.resolve("mixin_pre.json")).toString(Charsets.UTF_8),
+                )
+                assertFalse(Files.exists(files.resolve("app_settings.json")))
+
+                val arrayRoot = controller.saveMixin(MixinKind.POST, "[1, 2, 3]")
+                assertTrue(arrayRoot.isFailure)
+                assertTrue(arrayRoot.exceptionOrNull()?.message?.contains("根节点必须是 JSON 对象") == true)
+                assertFalse(
+                    "invalid root must not create mixin_post.json",
+                    Files.exists(files.resolve("mixin_post.json")),
+                )
+
+                val oversize = "{\"a\":\"" + "x".repeat(MixinEditorValidator.MAX_MIXIN_BYTES) + "\"}"
+                val tooBig = controller.saveMixin(MixinKind.PRE, oversize)
+                assertTrue(tooBig.isFailure)
+                assertTrue(tooBig.exceptionOrNull()?.message?.contains("2 MB") == true)
+                assertEquals(
+                    original,
+                    Files.readAllBytes(files.resolve("mixin_pre.json")).toString(Charsets.UTF_8),
+                )
+            } finally {
+                controller.close()
+            }
+        }
+    }
+
+    @Test
+    fun saveMixin_switchOffWhileRunning_writesVerbatimKeepsSwitchOffAndNeedsNoReload() {
+        runBlocking {
+            val files = temporaryFolder.newFolder("save-mixin-disabled").toPath()
+            val marker = CoreProcessMarker(files, FakeProbe(liveBg))
+            marker.markRunning(4321)
+            val controller = newController(files, marker, newClient(files, FakeBridgeFactory()))
+            try {
+                assertTrue(controller.running.value)
+                assertFalse(controller.shared.value.enablePreMixin)
+                val edited = "{\n" +
+                    "  // keep this note\n" +
+                    "  \"outbounds\": [\n" +
+                    "    { \"type\": \"direct\", \"tag\": \"copied\" },\n" +
+                    "  ],\n" +
+                    "  \"log\": { \"level\": \"debug\" },\n" +
+                    "}\n"
+
+                val saved = controller.saveMixin(MixinKind.PRE, edited)
+
+                assertTrue(saved.isSuccess)
+                assertEquals("disabled Mixin needs no hot reload", false, saved.getOrNull())
+                assertEquals(
+                    "valid JSONC must be written verbatim with comments and trailing commas",
+                    edited,
+                    Files.readAllBytes(files.resolve("mixin_pre.json")).toString(Charsets.UTF_8),
+                )
+                assertFalse("saveMixin must never flip the Mixin switch", controller.shared.value.enablePreMixin)
+                assertFalse(controller.reloadNeeded.value)
+                assertFalse("saveMixin must not touch shared settings", Files.exists(files.resolve("app_settings.json")))
+            } finally {
+                controller.close()
+            }
+        }
+    }
+
+    @Test
+    fun saveMixin_enabledWhileRunning_reportsReloadNeedAndBlankContentDoesNot() {
+        runBlocking {
+            val files = temporaryFolder.newFolder("save-mixin-enabled").toPath()
+            Files.write(
+                files.resolve("app_settings.json"),
+                """{"EnablePreMixin":true}""".toByteArray(Charsets.UTF_8),
+            )
+            val marker = CoreProcessMarker(files, FakeProbe(liveBg))
+            marker.markRunning(4321)
+            val runtime = FakeRuntimeBridge()
+            val controller = newController(files, marker, newClient(files, FakeBridgeFactory(), runtime))
+            try {
+                assertTrue(controller.running.value)
+                assertTrue(controller.shared.value.enablePreMixin)
+                val finalText = "{\n" +
+                    "  // keep this note\n" +
+                    "  \"outbounds\": [\n" +
+                    "    { \"type\": \"direct\", \"tag\": \"copied\" },\n" +
+                    "  ],\n" +
+                    "  \"log\": { \"level\": \"info\" },\n" +
+                    "}\n// trailing comment stays\n"
+
+                val saved = controller.saveMixin(MixinKind.PRE, finalText)
+
+                assertTrue(saved.isSuccess)
+                assertEquals("enabled Mixin with a running VPN needs a hot reload", true, saved.getOrNull())
+                assertTrue(controller.reloadNeeded.value)
+                val onDisk = Files.readAllBytes(files.resolve("mixin_pre.json")).toString(Charsets.UTF_8)
+                assertEquals("edited text and comments must be written verbatim", finalText, onDisk)
+                assertTrue(onDisk.contains("// keep this note"))
+                assertTrue(onDisk.contains("// trailing comment stays"))
+                assertTrue(controller.shared.value.enablePreMixin)
+
+                // Blank content merges no fields, so it saves without requesting a reload.
+                val blank = controller.saveMixin(MixinKind.PRE, "   \n")
+                assertTrue(blank.isSuccess)
+                assertEquals(false, blank.getOrNull())
+                assertEquals("   \n", Files.readAllBytes(files.resolve("mixin_pre.json")).toString(Charsets.UTF_8))
+            } finally {
+                controller.close()
+            }
+        }
+    }
+
     private fun newController(
         files: Path,
         marker: CoreProcessMarker,
         client: LibboxClient,
         runBackgroundInit: Boolean = false,
-    ): AppController = AppController(
-        appContext = null,
-        coreDirectory = files,
-        marker = marker,
-        client = client,
-        runBackgroundInit = runBackgroundInit,
+        connectivityChecker: ConnectivityChecker? = null,
+        connectivityAutoDelayMs: Long = 1_200L,
+    ): AppController = if (connectivityChecker == null) {
+        AppController(
+            appContext = null,
+            coreDirectory = files,
+            marker = marker,
+            client = client,
+            runBackgroundInit = runBackgroundInit,
+            connectivityAutoDelayMs = connectivityAutoDelayMs,
+        )
+    } else {
+        AppController(
+            appContext = null,
+            coreDirectory = files,
+            marker = marker,
+            client = client,
+            runBackgroundInit = runBackgroundInit,
+            connectivityChecker = connectivityChecker,
+            connectivityAutoDelayMs = connectivityAutoDelayMs,
+        )
+    }
+
+    private fun sampleConnectivity(status: ProxyProbeStatus): ConnectivityResult = ConnectivityResult(
+        direct = ChannelIpResult(
+            ipv4 = ExitIpInfo("203.0.113.1", "中国 山东 济南", "电信"),
+            ipv6 = ExitIpInfo("240e:3b0::1", "中国 山东 济南", "电信"),
+        ),
+        proxy = if (status == ProxyProbeStatus.AVAILABLE) {
+            ChannelIpResult(ipv4 = ExitIpInfo("198.51.100.1", "United States", "Example ISP"))
+        } else {
+            ChannelIpResult.EMPTY
+        },
+        googleMs = 120L,
+        githubMs = 240L,
+        cloudflareMs = 80L,
+        proxyStatus = status,
     )
 
     private fun newClient(
@@ -355,6 +722,7 @@ class AppControllerTest {
 
     private class FakeRuntimeBridge : BoxRuntimeBridge {
         val vpnConsentIntentCalls = AtomicInteger()
+        val reloadCalls = AtomicInteger()
         override fun ensureNativeReady() = Unit
         override fun nativeVersion(): String = "1.14.10-test"
         override fun vpnConsentIntent(): Intent? {
@@ -363,7 +731,9 @@ class AppControllerTest {
         }
         override fun startCoreService() = Unit
         override fun stopCoreService() = Unit
-        override fun reloadCoreService() = Unit
+        override fun reloadCoreService() {
+            reloadCalls.incrementAndGet()
+        }
     }
 
     private class FakeBridgeFactory : CommandBridgeFactory {

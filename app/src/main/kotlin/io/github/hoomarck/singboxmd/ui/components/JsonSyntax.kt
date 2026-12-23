@@ -4,17 +4,20 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.OffsetMapping
+import androidx.compose.ui.text.input.TransformedText
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.withStyle
 
 enum class JsonTokenKind { PLAIN, KEY, STRING, NUMBER, LITERAL, COMMENT }
@@ -117,22 +120,7 @@ fun JsonSyntaxText(
     modifier: Modifier = Modifier,
 ) {
     val scheme = MaterialTheme.colorScheme
-    val annotated: AnnotatedString = remember(source, scheme) {
-        val tokens = tokenizeJsonc(source)
-        buildAnnotatedString {
-            tokens.forEach { token ->
-                val style = when (token.kind) {
-                    JsonTokenKind.KEY -> SpanStyle(color = scheme.primary, fontWeight = FontWeight.SemiBold)
-                    JsonTokenKind.STRING -> SpanStyle(color = scheme.tertiary)
-                    JsonTokenKind.NUMBER -> SpanStyle(color = scheme.secondary, fontWeight = FontWeight.Medium)
-                    JsonTokenKind.LITERAL -> SpanStyle(color = scheme.error, fontWeight = FontWeight.Medium)
-                    JsonTokenKind.COMMENT -> SpanStyle(color = scheme.onSurfaceVariant)
-                    JsonTokenKind.PLAIN -> SpanStyle(color = scheme.onSurface)
-                }
-                withStyle(style) { append(token.text) }
-            }
-        }
-    }
+    val annotated: AnnotatedString = remember(source, scheme) { highlightJsonc(source, scheme) }
     SelectionContainer(modifier = modifier) {
         Text(
             text = annotated,
@@ -143,5 +131,32 @@ fun JsonSyntaxText(
                 .verticalScroll(rememberScrollState())
                 .horizontalScroll(rememberScrollState()),
         )
+    }
+}
+
+/**
+ * Live JSONC highlight for editable fields. It reuses [tokenizeJsonc] and the
+ * same MD3E semantic color roles as [JsonSyntaxText]; text length is unchanged
+ * so cursor and selection offsets stay identity-mapped.
+ */
+class JsoncVisualTransformation(private val colorScheme: ColorScheme) : VisualTransformation {
+    override fun filter(text: AnnotatedString): TransformedText =
+        TransformedText(highlightJsonc(text.text, colorScheme), OffsetMapping.Identity)
+}
+
+private fun highlightJsonc(source: String, scheme: ColorScheme): AnnotatedString {
+    val tokens = tokenizeJsonc(source)
+    return buildAnnotatedString {
+        tokens.forEach { token ->
+            val style = when (token.kind) {
+                JsonTokenKind.KEY -> SpanStyle(color = scheme.primary, fontWeight = FontWeight.SemiBold)
+                JsonTokenKind.STRING -> SpanStyle(color = scheme.tertiary)
+                JsonTokenKind.NUMBER -> SpanStyle(color = scheme.secondary, fontWeight = FontWeight.Medium)
+                JsonTokenKind.LITERAL -> SpanStyle(color = scheme.error, fontWeight = FontWeight.Medium)
+                JsonTokenKind.COMMENT -> SpanStyle(color = scheme.onSurfaceVariant)
+                JsonTokenKind.PLAIN -> SpanStyle(color = scheme.onSurface)
+            }
+            withStyle(style) { append(token.text) }
+        }
     }
 }

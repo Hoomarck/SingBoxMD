@@ -1,9 +1,16 @@
 package io.github.hoomarck.singboxmd
 
+import android.Manifest
+import android.app.Activity
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.compose.setContent
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import io.github.hoomarck.singboxmd.coresync.AppSettingsAstStore
 import io.github.hoomarck.singboxmd.ui.AppController
 import io.github.hoomarck.singboxmd.ui.AppLocales
@@ -21,23 +28,51 @@ import kotlinx.serialization.json.contentOrNull
  */
 class MainActivity : AppCompatActivity() {
     private lateinit var controller: AppController
+    private var started = false
+    private var autoConnectPending = false
+
+    private val vpnLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            controller.startCore()
+        } else {
+            controller.notify(R.string.notice_vpn_denied)
+        }
+    }
+
+    private val notificationLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+        // A denied notification permission on Android 13+ does not block the VPN.
+        launchVpnConsentFlow()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         applyStoredLocale()
         enableEdgeToEdge()
         controller = AppController(application)
+        // Consume the tile trigger even on recreation so a configuration change
+        // cannot replay an old auto-connect request.
+        consumeAutoConnectExtra(intent, allowTrigger = savedInstanceState == null)
         setContent {
             SingboxMdApp(controller)
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        consumeAutoConnectExtra(intent, allowTrigger = true)
+        maybeAutoConnect()
+    }
+
     override fun onStart() {
         super.onStart()
         controller.onForeground()
+        started = true
+        maybeAutoConnect()
     }
 
     override fun onStop() {
+        started = false
         controller.onBackground()
         super.onStop()
     }
@@ -47,11 +82,43 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
+    private fun consumeAutoConnectExtra(intent: Intent?, allowTrigger: Boolean) {
+        if (intent == null) return
+        val requested = intent.getBooleanExtra(EXTRA_AUTO_CONNECT_VPN, false)
+        intent.removeExtra(EXTRA_AUTO_CONNECT_VPN)
+        if (requested && allowTrigger) autoConnectPending = true
+    }
+
+    /** Mirrors the Overview screen's "Connect VPN" flow after a tile consent hand-off. */
+    private fun maybeAutoConnect() {
+        if (!autoConnectPending || !started) return
+        autoConnectPending = false
+        if (controller.running.value) return
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            launchVpnConsentFlow()
+        }
+    }
+
+    private fun launchVpnConsentFlow() {
+        val consent = controller.client.vpnConsentIntent()
+        if (consent != null) vpnLauncher.launch(consent) else controller.startCore()
+    }
+
     private fun applyStoredLocale() {
         val root = runCatching {
             AppSettingsAstStore(filesDir.toPath()).readSharedSettings()
         }.getOrNull()
         val raw = (root?.get("Language") as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
         runCatching { AppLocales.apply(AppLocales.normalize(raw)) }
+    }
+
+    companion object {
+        const val EXTRA_AUTO_CONNECT_VPN: String =
+            "io.github.hoomarck.singboxmd.extra.AUTO_CONNECT_VPN"
     }
 }
