@@ -25,8 +25,8 @@
 
 ## ✨ 功能亮点
 
-- 🎨 **原生 Material 3 Expressive 外观**　支持 Android 12+ Monet 动态取色、多套预设与自定义 RGB 主题色板，支持浅色 / 深色 / 跟随系统，以及简体中文 / 繁體中文 / English 原地无闪烁切换。
-- ⚡ **内置核心与便捷控制**　内置官方 `libbox`（sing-box 1.14）内核，提供系统快捷设置磁贴（QS Tile）、实时网速与流量波浪进度条、出口 IP 与连通性检测。
+- 🎨 **原生 Material 3 Expressive 外观**　支持 Android 12+ Monet 动态取色，以及简体中文 / 繁體中文 / English 。
+- ⚡ **便捷控制**　提供系统快捷设置磁贴、实时网速与流量波浪进度条、出口 IP 与连通性检测。
 - 📦 **订阅、Mixin 与分应用代理**　支持远程链接、剪贴板、二维码扫描与本地文件导入，支持前置 / 后置 Mixin 配置拓展、规则集管理及分应用代理（白名单 / 黑名单）。
 - 💾 **本地与 WebDAV 备份同步（与 Windows 端配置通用）**　与桌面端项目 **[SingBoxWinUI](https://github.com/Hoomarck/SingBoxWinUI)** 共用配置与 WebDAV 备份格式，订阅、Mixin 与核心配置可在 Windows 与 Android 设备之间无缝同步与互导。
 
@@ -35,7 +35,7 @@
 ## 📦 下载与安装
 
 > 💡 **首次安装推荐**
-> 绝大多数现代 Android 手机请直接下载 **`SingboxMD-v1.0.0-arm64-v8a.apk`**（体积更小，内置 `libbox` 核心，安装即可使用）。如使用较老的 32 位设备、x86 设备或模拟器，请下载 `universal` 全架构版本。
+> 绝大多数现代 Android 手机请直接下载 **`SingboxMD-v1.0.0-arm64-v8a.apk`**。如使用较老的 32 位设备、x86 设备或模拟器，请下载 `universal` 全架构版本。
 
 | 版本 | 适合谁 | 文件名 |
 | :--- | :--- | :--- |
