@@ -1,3 +1,5 @@
+<p align="right"><a href="README.en.md">English</a> | 简体中文</p>
+
 <div align="center">
 
 # SingboxMD
