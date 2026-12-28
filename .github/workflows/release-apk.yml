@@ -114,15 +114,17 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Install Android platform 36
         shell: bash
         run: |
           set -euo pipefail
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager --install 'platforms;android-36' 'build-tools;36.0.0' >/dev/null
+          sdk_root="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=${sdk_root}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${sdk_root}" >> "$GITHUB_ENV"
+          sdkmanager="${sdk_root}/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$sdkmanager"
+          yes | "$sdkmanager" --licenses >/dev/null || true
+          "$sdkmanager" --install 'platform-tools' 'platforms;android-36' 'build-tools;36.0.0' >/dev/null
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -168,7 +170,7 @@ jobs:
           output="artifacts/SingboxMD-${VERSION_NAME}-${VARIANT}.apk"
           if [[ -n "${ANDROID_KEYSTORE_BASE64:-}" ]]; then
             keystore="${RUNNER_TEMP}/singboxmd-release.keystore"
-            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$keystore"
             apksigner="$(find "${ANDROID_HOME}/build-tools" -type f -name apksigner | sort -V | tail -n 1)"
             test -x "$apksigner"
             "$apksigner" sign \
