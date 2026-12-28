@@ -54,7 +54,7 @@
 
 ---
 
-## 🔗 兄弟项目（配置通用）
+## 🔗 桌面端项目（配置通用）
 
 - **[SingBoxWinUI](https://github.com/Hoomarck/SingBoxWinUI)**　基于 Windows 11 Fluent Design 与云母（Mica）材质的原生轻量级 sing-box 客户端。SingboxMD 与 SingBoxWinUI 配置通用，支持通过本地备份包或 WebDAV 在双端同步订阅、Mixin 与通用设置。
 
