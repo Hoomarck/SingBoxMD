@@ -190,6 +190,24 @@ class SharedHashConsistencyTest {
     }
 
     @Test
+    fun compute_ignoresAndroidLocalThemeSeedAndCustomColor() {
+        val root = temporaryFolder.newFolder("vector-android-theme").toPath()
+        write(
+            root,
+            "android_settings.json",
+            """{"themeSeed":"purple","customThemeColor":"#6750A4","tunMtu":1400}""",
+        )
+        val baseline = SharedHash.compute(root)
+        write(
+            root,
+            "android_settings.json",
+            """{"themeSeed":"blue","customThemeColor":"#3964FE","tunMtu":1400}""",
+        )
+        assertEquals(baseline, SharedHash.compute(root))
+        assertEquals(14, SharedHash.SHARED_SETTING_KEYS.size)
+    }
+
+    @Test
     fun emptyDirectory_hashesEmptyInput() {
         val root = temporaryFolder.newFolder("empty").toPath()
         assertEquals(

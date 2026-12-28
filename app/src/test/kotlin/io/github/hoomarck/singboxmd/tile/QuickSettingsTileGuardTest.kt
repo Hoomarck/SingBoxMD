@@ -21,7 +21,7 @@ class QuickSettingsTileGuardTest {
 
         assertTrue(block.contains("""android:exported="true""""))
         assertTrue(block.contains("""android:permission="android.permission.BIND_QUICK_SETTINGS_TILE""""))
-        assertTrue(block.contains("""android:icon="@drawable/ic_vpn_notification""""))
+        assertTrue(block.contains("""android:icon="@drawable/ic_qs_tile""""))
         assertTrue(block.contains("""android:label="@string/qs_tile_label""""))
         assertTrue(block.contains("""android.service.quicksettings.action.QS_TILE"""))
         assertFalse("Tile must stay in the main process", block.contains("""android:process=":bg""""))

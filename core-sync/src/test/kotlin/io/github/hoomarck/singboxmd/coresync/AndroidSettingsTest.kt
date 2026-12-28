@@ -81,6 +81,36 @@ class AndroidSettingsTest {
     }
 
     @Test
+    fun themeSeed_defaultsToPurpleAndMonetDisabled_andNormalizesUnsupportedValues() {
+        val files = temporaryFolder.newFolder("theme-seed-default").toPath()
+        val store = AndroidSettingsStore(files)
+        assertFalse("Monet dynamic color defaults to off for fresh installs", AndroidSettings().dynamicColor)
+        assertEquals(ThemeSeedPreset.PURPLE, AndroidSettings().themeSeed)
+        assertEquals(ThemeSeedPreset.DEFAULT_CUSTOM_HEX, AndroidSettings().customThemeColor)
+        assertEquals(ThemeSeedPreset.PURPLE, store.load().themeSeed)
+        assertFalse(store.load().dynamicColor)
+        for (preset in listOf(ThemeSeedPreset.PURPLE, ThemeSeedPreset.PINK, ThemeSeedPreset.BLUE, ThemeSeedPreset.PINE, ThemeSeedPreset.CUSTOM)) {
+            store.save(AndroidSettings(themeSeed = preset, customThemeColor = "#a1b2c3"))
+            assertEquals(preset, AndroidSettingsStore(files).load().themeSeed)
+        }
+        assertEquals("#A1B2C3", AndroidSettingsStore(files).load().customThemeColor)
+        Files.write(store.file, """{"themeSeed":"neon-rainbow","customThemeColor":"not-a-color"}""".toByteArray(Charsets.UTF_8))
+        val normalized = store.load()
+        assertEquals(ThemeSeedPreset.PURPLE, normalized.themeSeed)
+        assertEquals(ThemeSeedPreset.DEFAULT_CUSTOM_HEX, normalized.customThemeColor)
+        assertEquals("#6750A4", ThemeSeedPreset.normalizeCustomHex(null))
+        assertEquals("#6750A4", ThemeSeedPreset.normalizeCustomHex("6750A4"))
+        assertEquals("#6750A4", ThemeSeedPreset.normalizeCustomHex("#12345G"))
+        assertTrue(ThemeSeedPreset.isValidCustomHex("#3964FE"))
+        assertTrue(ThemeSeedPreset.isValidCustomHex(" #abcdef "))
+        assertFalse(ThemeSeedPreset.isValidCustomHex("#ABC"))
+        assertFalse(ThemeSeedPreset.isValidCustomHex("#12345678"))
+        assertEquals("#3964FE", ThemeSeedPreset.seedHex(ThemeSeedPreset.BLUE, "#A1B2C3"))
+        assertEquals("#D85C8A", ThemeSeedPreset.seedHex(ThemeSeedPreset.PINK, "#A1B2C3"))
+        assertEquals("#2B6E4F", ThemeSeedPreset.seedHex(ThemeSeedPreset.PINE, "#A1B2C3"))
+    }
+
+    @Test
     fun webDavEndpoint_defaultsToEmpty_persistsAndSurvivesUpdatesAndFreshStore() {
         val files = temporaryFolder.newFolder("webdav-local").toPath()
         val store = AndroidSettingsStore(files)
@@ -113,5 +143,33 @@ class AndroidSettingsTest {
         assertEquals(saved.webDavUrl, afterOtherUpdate.webDavUrl)
         assertEquals(saved.webDavUsername, afterOtherUpdate.webDavUsername)
         assertEquals(saved.webDavPassword, afterOtherUpdate.webDavPassword)
+    }
+
+    @Test
+    fun autoCheckAppUpdate_defaultsTrue_andPersistsExplicitChoice() {
+        val files = temporaryFolder.newFolder("auto-update-setting").toPath()
+        val store = AndroidSettingsStore(files)
+        assertTrue("fresh settings enable automatic update checks", AndroidSettings().autoCheckAppUpdate)
+        assertTrue("missing legacy field must deserialize to true", store.load().autoCheckAppUpdate)
+
+        Files.write(store.file, """{"themeMode":"Dark"}""".toByteArray(Charsets.UTF_8))
+        val legacy = store.load()
+        assertTrue("old android_settings.json without the new key defaults to true", legacy.autoCheckAppUpdate)
+
+        store.save(legacy.copy(autoCheckAppUpdate = false))
+        val savedFalse = AndroidSettingsStore(files).load()
+        assertFalse(savedFalse.autoCheckAppUpdate)
+        val falseJson = kotlinx.serialization.json.Json.parseToJsonElement(
+            Files.readAllBytes(store.file).toString(Charsets.UTF_8),
+        ) as JsonObject
+        assertEquals("false", falseJson.getValue("autoCheckAppUpdate").jsonPrimitive.content)
+
+        store.save(savedFalse.copy(tunMtu = 1400))
+        assertFalse("unrelated saves must preserve the disabled flag", AndroidSettingsStore(files).load().autoCheckAppUpdate)
+
+        store.save(AndroidSettingsStore(files).load().copy(autoCheckAppUpdate = true))
+        val savedTrue = AndroidSettingsStore(files).load()
+        assertTrue(savedTrue.autoCheckAppUpdate)
+        assertEquals(1400, savedTrue.tunMtu)
     }
 }

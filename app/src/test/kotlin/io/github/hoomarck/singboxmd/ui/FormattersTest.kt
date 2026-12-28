@@ -1,11 +1,9 @@
 package io.github.hoomarck.singboxmd.ui
 
 import io.github.hoomarck.singboxmd.coreconfig.ProfileItem
-import io.github.hoomarck.singboxmd.ui.format.LatencyBucket
 import io.github.hoomarck.singboxmd.ui.format.formatBytes
 import io.github.hoomarck.singboxmd.ui.format.formatDateTime
 import io.github.hoomarck.singboxmd.ui.format.formatExpiry
-import io.github.hoomarck.singboxmd.ui.format.latencyBucket
 import io.github.hoomarck.singboxmd.ui.format.trafficSummary
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -70,14 +68,5 @@ class FormattersTest {
         )
         assertEquals("legacy-text", formatDateTime("legacy-text", ZoneOffset.UTC))
         assertNull(formatDateTime("   ", ZoneOffset.UTC))
-    }
-
-    @Test
-    fun latencyBuckets_usePositiveDelaysOnly() {
-        assertEquals(LatencyBucket.UNKNOWN, latencyBucket(-1))
-        assertEquals(LatencyBucket.UNKNOWN, latencyBucket(0))
-        assertEquals(LatencyBucket.GOOD, latencyBucket(49))
-        assertEquals(LatencyBucket.FAIR, latencyBucket(200))
-        assertEquals(LatencyBucket.POOR, latencyBucket(500))
     }
 }

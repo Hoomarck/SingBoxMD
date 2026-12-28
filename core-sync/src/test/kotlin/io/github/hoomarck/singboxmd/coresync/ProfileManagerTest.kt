@@ -257,4 +257,73 @@ class ProfileManagerTest {
         val emptyPath = temporaryFolder.newFolder("no-profile").toPath().resolve("missing.json")
         assertEquals(ProfileSummary.EMPTY, ProfileManager.parseSummary(emptyPath))
     }
+
+    @Test
+    fun updateProfileMetadata_roundTripsWindowsFields_andNeverRewritesConfigBody() {
+        val root = temporaryFolder.newFolder("metadata-edit").toPath()
+        val manager = ProfileManager(root, client)
+        val local = manager.createLocal("  本地示例  ")
+        val localBody = manager.readProfileConfig(local)
+        assertEquals(ProfileManager.DEFAULT_LOCAL_CONFIG, localBody)
+        assertEquals(0, local.nodeCount)
+        assertFalse(local.isRemote)
+
+        val renamed = manager.updateProfileMetadata(local, "  新名称  ", "   ", 1440)
+        assertEquals(local.id, renamed.id)
+        assertEquals(local.fileName, renamed.fileName)
+        assertEquals("新名称", renamed.name)
+        assertFalse(renamed.isRemote)
+        assertEquals("", renamed.url)
+        assertEquals(0, renamed.updateIntervalMinutes)
+        assertEquals(localBody, manager.readProfileConfig(renamed))
+
+        val converted = manager.updateProfileMetadata(renamed, "在线化", " https://sub.example.test/a ", 4320)
+        assertTrue(converted.isRemote)
+        assertEquals("https://sub.example.test/a", converted.url)
+        assertEquals(4320, converted.updateIntervalMinutes)
+        assertEquals(localBody, readUtf8(root.resolve("profiles/${converted.fileName}")))
+        val reloaded = ProfileManager(root, client).also { it.load() }.profiles.single()
+        assertEquals(converted, reloaded)
+        val encoded = (RelaxedJson.parseToJsonElement(readUtf8(root.resolve("profiles.json"))).jsonObject.getValue("Profiles") as JsonArray)[0].jsonObject
+        assertEquals("在线化", encoded.getValue("Name").jsonPrimitive.content)
+        assertEquals("https://sub.example.test/a", encoded.getValue("Url").jsonPrimitive.content)
+        assertEquals(4320, encoded.getValue("UpdateIntervalMinutes").jsonPrimitive.content.toInt())
+        assertTrue(encoded.getValue("IsRemote").jsonPrimitive.content.toBoolean())
+
+        assertThrows(IllegalArgumentException::class.java) { manager.updateProfileMetadata(converted, "x", "   ", 60) }
+        assertThrows(IllegalArgumentException::class.java) { manager.updateProfileMetadata(converted, "   ", converted.url, 60) }
+        assertThrows(IllegalArgumentException::class.java) { manager.updateProfileMetadata(renamed, "x", "ftp://bad", 60) }
+        assertThrows(IllegalArgumentException::class.java) { manager.updateProfileMetadata(renamed, "x", "", -1) }
+        assertEquals(converted, manager.profiles.single())
+    }
+
+    @Test
+    fun addProfile_createsManualLocal_orImportsValidatedOnline_andPreservesSchema() {
+        val root = temporaryFolder.newFolder("manual-add").toPath()
+        val manager = ProfileManager(root, client)
+
+        val local = manager.addProfile("  手动本地  ", "   ", 4320)
+        assertEquals("手动本地", local.name)
+        assertFalse(local.isRemote)
+        assertEquals("", local.url)
+        assertEquals(0, local.updateIntervalMinutes)
+        assertEquals(ProfileManager.DEFAULT_LOCAL_CONFIG, manager.readProfileConfig(local))
+        assertTrue(Files.isRegularFile(root.resolve("profiles/${local.fileName}")))
+
+        val body = """{"outbounds":[{"type":"socks","tag":"手动在线"}]}"""
+        server.enqueue(MockResponse(200, body = body))
+        val online = manager.addProfile(" 手动在线 ", server.url("/manual").toString(), 4320)
+        assertEquals("手动在线", online.name)
+        assertTrue(online.isRemote)
+        assertEquals(4320, online.updateIntervalMinutes)
+        assertEquals(1, online.nodeCount)
+        assertEquals(body, manager.readProfileConfig(online))
+        assertEquals("/manual", server.takeRequest().target)
+        assertEquals(listOf("手动本地", "手动在线"), manager.profiles.map { it.name })
+
+        assertThrows(IllegalArgumentException::class.java) { manager.addProfile("   ", "", 0) }
+        assertThrows(IllegalArgumentException::class.java) { manager.addProfile("x", "ftp://not-http", 0) }
+        assertThrows(IllegalArgumentException::class.java) { manager.addProfile("x", "", -1) }
+        assertEquals(2, manager.profiles.size)
+    }
 }

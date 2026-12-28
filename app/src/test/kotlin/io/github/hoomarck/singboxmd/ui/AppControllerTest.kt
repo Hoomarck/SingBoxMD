@@ -3,6 +3,8 @@ package io.github.hoomarck.singboxmd.ui
 import android.content.Intent
 import io.github.hoomarck.singboxmd.coresync.AndroidSettings
 import io.github.hoomarck.singboxmd.coresync.AndroidSettingsStore
+import io.github.hoomarck.singboxmd.coresync.PerAppProxyMode
+import io.github.hoomarck.singboxmd.coresync.ThemeSeedPreset
 import io.github.hoomarck.singboxmd.ipc.BoxRuntimeBridge
 import io.github.hoomarck.singboxmd.ipc.CommandBridge
 import io.github.hoomarck.singboxmd.ipc.CommandBridgeFactory
@@ -15,11 +17,15 @@ import io.github.hoomarck.singboxmd.ipc.LibboxClient
 import io.github.hoomarck.singboxmd.ipc.ProcessInfoSnapshot
 import io.github.hoomarck.singboxmd.ipc.ProcessProbe
 import io.github.hoomarck.singboxmd.ipc.ProcessSnapshot
+import io.github.hoomarck.singboxmd.net.AppUpdateChecker
+import io.github.hoomarck.singboxmd.net.AppUpdateHttpTransport
+import io.github.hoomarck.singboxmd.net.AppUpdateInfo
 import io.github.hoomarck.singboxmd.net.ChannelIpResult
 import io.github.hoomarck.singboxmd.net.ConnectivityChecker
 import io.github.hoomarck.singboxmd.net.ConnectivityResult
 import io.github.hoomarck.singboxmd.net.ExitIpInfo
 import io.github.hoomarck.singboxmd.net.ProxyProbeStatus
+import io.github.hoomarck.singboxmd.net.UpdateHttpResponse
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
@@ -628,6 +634,197 @@ class AppControllerTest {
         }
     }
 
+    @Test
+    fun commitPerAppProxy_whenRunning_persistsAndroidOnlyAndRequestsCoreReload() {
+        val files = temporaryFolder.newFolder("per-app-save-running").toPath()
+        val marker = CoreProcessMarker(files, FakeProbe(liveBg))
+        marker.markRunning(4321)
+        val runtime = FakeRuntimeBridge()
+        val controller = newController(files, marker, newClient(files, FakeBridgeFactory(), runtime))
+        try {
+            assertTrue(controller.running.value)
+            val outcome = CompletableDeferred<Pair<Boolean, Boolean>>()
+            controller.commitPerAppProxy(
+                mode = PerAppProxyMode.ALLOW,
+                packages = listOf("com.example.chat", " com.example.browser ", "com.example.chat", ""),
+            ) { saved, wasRunning -> outcome.complete(saved to wasRunning) }
+            await { outcome.isCompleted }
+            assertEquals(true to true, runBlocking { outcome.await() })
+
+            val stored = AndroidSettingsStore(files).load()
+            assertEquals(PerAppProxyMode.ALLOW, stored.perAppProxyMode)
+            assertEquals(setOf("com.example.chat", "com.example.browser"), stored.perAppProxyPackages)
+            await { runtime.reloadCalls.get() == 1 }
+            assertEquals("running core must be reloaded to apply per-app rules", 1, runtime.reloadCalls.get())
+            assertFalse(controller.reloadNeeded.value)
+            assertFalse("per-app commit must never touch shared app_settings.json", Files.exists(files.resolve("app_settings.json")))
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test
+    fun commitPerAppProxy_whenStopped_persistsWithoutReloadingCore() {
+        val files = temporaryFolder.newFolder("per-app-save-stopped").toPath()
+        val marker = CoreProcessMarker(files, FakeProbe(liveBg))
+        val runtime = FakeRuntimeBridge()
+        val controller = newController(files, marker, newClient(files, FakeBridgeFactory(), runtime))
+        try {
+            assertFalse(controller.running.value)
+            val outcome = CompletableDeferred<Pair<Boolean, Boolean>>()
+            controller.commitPerAppProxy(
+                mode = PerAppProxyMode.DISALLOW,
+                packages = listOf("com.example.bank"),
+            ) { saved, wasRunning -> outcome.complete(saved to wasRunning) }
+            await { outcome.isCompleted }
+            assertEquals(true to false, runBlocking { outcome.await() })
+
+            val stored = AndroidSettingsStore(files).load()
+            assertEquals(PerAppProxyMode.DISALLOW, stored.perAppProxyMode)
+            assertEquals(setOf("com.example.bank"), stored.perAppProxyPackages)
+            assertEquals("stopped core must not be reloaded", 0, runtime.reloadCalls.get())
+            assertFalse(controller.reloadNeeded.value)
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test
+    fun themeSeedAndCustomColor_persistWithoutTouchingSharedOrReloadingCore() {
+        val files = temporaryFolder.newFolder("theme-seed-save").toPath()
+        val marker = CoreProcessMarker(files, FakeProbe(liveBg))
+        marker.markRunning(4321)
+        val runtime = FakeRuntimeBridge()
+        val controller = newController(files, marker, newClient(files, FakeBridgeFactory(), runtime))
+        try {
+            controller.setThemeSeed(ThemeSeedPreset.BLUE)
+            await { controller.android.value.themeSeed == ThemeSeedPreset.BLUE && AndroidSettingsStore(files).load().themeSeed == ThemeSeedPreset.BLUE }
+            controller.setCustomThemeColor(" #12ab34 ")
+            await { AndroidSettingsStore(files).load().customThemeColor == "#12AB34" }
+            val stored = AndroidSettingsStore(files).load()
+            assertEquals(ThemeSeedPreset.BLUE, stored.themeSeed)
+            assertEquals("#12AB34", stored.customThemeColor)
+            controller.setCustomThemeColor("invalid")
+            await { AndroidSettingsStore(files).load().customThemeColor == ThemeSeedPreset.DEFAULT_CUSTOM_HEX }
+            controller.setThemeSeed("bogus")
+            await { AndroidSettingsStore(files).load().themeSeed == ThemeSeedPreset.PURPLE }
+            assertEquals(0, runtime.reloadCalls.get())
+            assertFalse(Files.exists(files.resolve("app_settings.json")))
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test
+    fun autoCheckAppUpdate_defaultsTrue_andPersistsWithoutSharedWriteOrCoreReload() {
+        val files = temporaryFolder.newFolder("auto-update-persist").toPath()
+        val marker = CoreProcessMarker(files, FakeProbe(liveBg))
+        marker.markRunning(4321)
+        val runtime = FakeRuntimeBridge()
+        val controller = newController(files, marker, newClient(files, FakeBridgeFactory(), runtime))
+        try {
+            assertTrue("new controller default must be enabled", controller.android.value.autoCheckAppUpdate)
+            controller.setAutoCheckAppUpdate(false)
+            await { !controller.android.value.autoCheckAppUpdate && !AndroidSettingsStore(files).load().autoCheckAppUpdate }
+            assertFalse(AndroidSettingsStore(files).load().autoCheckAppUpdate)
+
+            controller.setAutoCheckAppUpdate(true)
+            await { controller.android.value.autoCheckAppUpdate && AndroidSettingsStore(files).load().autoCheckAppUpdate }
+            assertTrue(AndroidSettingsStore(files).load().autoCheckAppUpdate)
+            assertEquals("update pref must not reload the core", 0, runtime.reloadCalls.get())
+            assertFalse("update pref must never create/touch shared app_settings.json", Files.exists(files.resolve("app_settings.json")))
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test
+    fun autoCheckAppUpdate_whenDisabled_doesNotRunOnInitOrForeground() {
+        val files = temporaryFolder.newFolder("auto-update-disabled").toPath()
+        AndroidSettingsStore(files).save(AndroidSettings(autoCheckAppUpdate = false))
+        val calls = AtomicInteger()
+        val checker = AppUpdateChecker(AppUpdateHttpTransport {
+            calls.incrementAndGet()
+            UpdateHttpResponse(404, "")
+        })
+        val marker = CoreProcessMarker(files, FakeProbe(liveBg))
+        val controller = newController(
+            files,
+            marker,
+            newClient(files, FakeBridgeFactory()),
+            runBackgroundInit = true,
+            updateChecker = checker,
+        )
+        try {
+            Thread.sleep(120L)
+            assertEquals("disabled preference must not auto-check from init", 0, calls.get())
+            AndroidSettingsStore(files).save(AndroidSettings(autoCheckAppUpdate = false, tunMtu = 1400))
+            controller.onForeground()
+            await { controller.android.value.tunMtu == 1400 }
+            Thread.sleep(120L)
+            assertEquals("disabled preference must not auto-check from foreground", 0, calls.get())
+            assertNull(controller.availableUpdate.value)
+            assertNull(controller.updateDialog.value)
+            assertFalse(controller.updateChecking.value)
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test
+    fun autoCheckAppUpdate_enabled_runsOncePerSessionAndManualCheckCanRePrompt() {
+        val files = temporaryFolder.newFolder("auto-update-once").toPath()
+        val calls = AtomicInteger()
+        val payload = """{"tag_name":"v1.2.0","html_url":"https://example.test/releases/v1.2.0","body":"Notes","published_at":"2026-12-28T00:00:00Z"}"""
+        val checker = AppUpdateChecker(AppUpdateHttpTransport {
+            calls.incrementAndGet()
+            UpdateHttpResponse(200, payload)
+        })
+        val marker = CoreProcessMarker(files, FakeProbe(liveBg))
+        val runtime = FakeRuntimeBridge()
+        val controller = newController(
+            files,
+            marker,
+            newClient(files, FakeBridgeFactory(), runtime),
+            runBackgroundInit = true,
+            updateChecker = checker,
+            appVersion = "1.0.0",
+        )
+        try {
+            await {
+                calls.get() == 1 && !controller.updateChecking.value &&
+                    controller.availableUpdate.value != null && controller.updateDialog.value != null
+            }
+            val expected = AppUpdateInfo(
+                latestVersion = "1.2.0",
+                releaseUrl = "https://example.test/releases/v1.2.0",
+                releaseNotes = "Notes",
+                publishedAt = "2026-12-28T00:00:00Z",
+            )
+            assertEquals(expected, controller.availableUpdate.value)
+            assertEquals(expected, controller.updateDialog.value)
+
+            controller.dismissUpdateDialog()
+            assertNull("Later dismisses the global prompt", controller.updateDialog.value)
+            assertEquals("update card data stays available after Later", expected, controller.availableUpdate.value)
+
+            AndroidSettingsStore(files).save(AndroidSettings(tunMtu = 1400))
+            controller.onForeground()
+            await { controller.android.value.tunMtu == 1400 }
+            Thread.sleep(120L)
+            assertEquals("automatic check must run at most once per session", 1, calls.get())
+            assertNull("ignored version must not re-prompt automatically", controller.updateDialog.value)
+
+            controller.checkForAppUpdate()
+            await { calls.get() == 2 && !controller.updateChecking.value && controller.updateDialog.value != null }
+            assertEquals(expected, controller.availableUpdate.value)
+            assertEquals("manual check shows the update prompt even after Later", expected, controller.updateDialog.value)
+            assertEquals(0, runtime.reloadCalls.get())
+        } finally {
+            controller.close()
+        }
+    }
+
     private fun newController(
         files: Path,
         marker: CoreProcessMarker,
@@ -635,25 +832,36 @@ class AppControllerTest {
         runBackgroundInit: Boolean = false,
         connectivityChecker: ConnectivityChecker? = null,
         connectivityAutoDelayMs: Long = 1_200L,
-    ): AppController = if (connectivityChecker == null) {
-        AppController(
-            appContext = null,
-            coreDirectory = files,
-            marker = marker,
-            client = client,
-            runBackgroundInit = runBackgroundInit,
-            connectivityAutoDelayMs = connectivityAutoDelayMs,
-        )
-    } else {
-        AppController(
-            appContext = null,
-            coreDirectory = files,
-            marker = marker,
-            client = client,
-            runBackgroundInit = runBackgroundInit,
-            connectivityChecker = connectivityChecker,
-            connectivityAutoDelayMs = connectivityAutoDelayMs,
-        )
+        updateChecker: AppUpdateChecker? = null,
+        appVersion: String = "1.0.0",
+    ): AppController {
+        val effectiveUpdateChecker = updateChecker ?: AppUpdateChecker(AppUpdateHttpTransport {
+            UpdateHttpResponse(404, "")
+        })
+        return if (connectivityChecker == null) {
+            AppController(
+                appContext = null,
+                coreDirectory = files,
+                marker = marker,
+                client = client,
+                runBackgroundInit = runBackgroundInit,
+                connectivityAutoDelayMs = connectivityAutoDelayMs,
+                updateChecker = effectiveUpdateChecker,
+                appVersion = appVersion,
+            )
+        } else {
+            AppController(
+                appContext = null,
+                coreDirectory = files,
+                marker = marker,
+                client = client,
+                runBackgroundInit = runBackgroundInit,
+                connectivityChecker = connectivityChecker,
+                connectivityAutoDelayMs = connectivityAutoDelayMs,
+                updateChecker = effectiveUpdateChecker,
+                appVersion = appVersion,
+            )
+        }
     }
 
     private fun sampleConnectivity(status: ProxyProbeStatus): ConnectivityResult = ConnectivityResult(

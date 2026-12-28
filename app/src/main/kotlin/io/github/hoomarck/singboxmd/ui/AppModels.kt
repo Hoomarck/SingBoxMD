@@ -4,6 +4,7 @@ import androidx.annotation.StringRes
 import androidx.appcompat.app.AppCompatDelegate
 import androidx.core.os.LocaleListCompat
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
@@ -12,7 +13,7 @@ enum class AppTab { OVERVIEW, SUBSCRIPTIONS, ACTIVITY, SETTINGS }
 
 enum class ActivitySection { CONNECTIONS, LOGS }
 
-enum class SettingsDetail { PER_APP, RULE_SETS, BACKUP, ABOUT }
+enum class SettingsDetail { PER_APP, ADVANCED, RULE_SETS, BACKUP, ABOUT }
 
 enum class MixinKind(val fileName: String, val sharedKey: String) {
     PRE("mixin_pre.json", "EnablePreMixin"),
@@ -23,21 +24,29 @@ enum class MixinKind(val fileName: String, val sharedKey: String) {
 object AppLocales {
     const val SYSTEM: String = "system"
     const val CHINESE: String = "zh-CN"
+    const val TRADITIONAL_CHINESE: String = "zh-TW"
     const val ENGLISH: String = "en-US"
 
     fun normalize(raw: String?): String {
-        val value = raw?.trim().orEmpty()
+        val value = raw?.trim()?.lowercase(java.util.Locale.ROOT).orEmpty()
+        if (value == SYSTEM || value == "follow_system" || value == "follow-system") return SYSTEM
+        val tag = value.replace('_', '-')
         return when {
-            value.equals(SYSTEM, ignoreCase = true) || value.equals("follow_system", ignoreCase = true) -> SYSTEM
-            value.startsWith("zh", ignoreCase = true) -> CHINESE
-            value.startsWith("en", ignoreCase = true) -> ENGLISH
+            tag.startsWith("zh") -> if (isTraditionalChineseTag(tag)) TRADITIONAL_CHINESE else CHINESE
+            tag.startsWith("en") -> ENGLISH
             else -> SYSTEM
         }
     }
 
+    private fun isTraditionalChineseTag(tag: String): Boolean =
+        tag == "zh-tw" || tag == "zh-hk" || tag == "zh-mo" || tag == "zh-hant" ||
+            tag.startsWith("zh-hant-") || tag.startsWith("zh-tw-") ||
+            tag.startsWith("zh-hk-") || tag.startsWith("zh-mo-")
+
     /** null means follow the device language (empty AppCompat locale list). */
     fun languageTag(mode: String): String? = when (normalize(mode)) {
         CHINESE -> CHINESE
+        TRADITIONAL_CHINESE -> TRADITIONAL_CHINESE
         ENGLISH -> ENGLISH
         else -> null
     }
@@ -61,6 +70,7 @@ data class SharedUiSettings(
     val enablePostMixin: Boolean = false,
     val clashMode: String = "Rule",
     val ruleSetBaseUrl: String = "",
+    val lastSelectedNodes: Map<String, String> = emptyMap(),
 )
 
 fun parseSharedUiSettings(root: JsonObject): SharedUiSettings {
@@ -77,6 +87,10 @@ fun parseSharedUiSettings(root: JsonObject): SharedUiSettings {
         enablePostMixin = bool("EnablePostMixin"),
         clashMode = string("ClashMode", "Rule").ifBlank { "Rule" },
         ruleSetBaseUrl = string("RuleSetBaseUrl"),
+        lastSelectedNodes = (root["LastSelectedNodes"] as? JsonObject)?.entries
+            ?.mapNotNull { (k, v) -> (v as? JsonPrimitive)?.contentOrNull?.let { k to it } }
+            ?.toMap()
+            .orEmpty(),
     )
 }
 

@@ -32,15 +32,31 @@ class UiModelsTest {
     fun appLocales_normalizesSharedLanguageValues() {
         assertEquals(AppLocales.SYSTEM, AppLocales.normalize(null))
         assertEquals(AppLocales.SYSTEM, AppLocales.normalize("follow_system"))
+        assertEquals(AppLocales.SYSTEM, AppLocales.normalize("follow-system"))
         assertEquals(AppLocales.SYSTEM, AppLocales.normalize("fr-FR"))
         assertEquals(AppLocales.CHINESE, AppLocales.normalize("zh-CN"))
         assertEquals(AppLocales.CHINESE, AppLocales.normalize("zh-Hans"))
+        assertEquals(AppLocales.TRADITIONAL_CHINESE, AppLocales.normalize("zh-TW"))
+        assertEquals(AppLocales.TRADITIONAL_CHINESE, AppLocales.normalize("zh-HK"))
+        assertEquals(AppLocales.TRADITIONAL_CHINESE, AppLocales.normalize("zh-MO"))
+        assertEquals(AppLocales.TRADITIONAL_CHINESE, AppLocales.normalize("zh-Hant"))
+        assertEquals(AppLocales.TRADITIONAL_CHINESE, AppLocales.normalize("zh_TW"))
+        assertEquals(AppLocales.TRADITIONAL_CHINESE, AppLocales.normalize("zh_hant_tw"))
         assertEquals(AppLocales.ENGLISH, AppLocales.normalize("en-US"))
         assertEquals(AppLocales.ENGLISH, AppLocales.normalize("EN"))
 
         assertNull(AppLocales.languageTag(AppLocales.SYSTEM))
-        assertEquals("zh-CN", AppLocales.languageTag("zh-TW"))
+        assertEquals("zh-CN", AppLocales.languageTag("zh-CN"))
+        assertEquals("zh-TW", AppLocales.languageTag("zh-TW"))
+        assertEquals("zh-TW", AppLocales.languageTag("zh-HK"))
+        assertEquals("zh-TW", AppLocales.languageTag("zh_Hant"))
         assertEquals("en-US", AppLocales.languageTag("en-GB"))
+
+        assertTrue(AppLocales.toLocaleList(AppLocales.SYSTEM).isEmpty)
+        assertEquals("zh-CN", AppLocales.toLocaleList("zh-CN").toLanguageTags())
+        assertEquals("zh-TW", AppLocales.toLocaleList("zh-HK").toLanguageTags())
+        assertEquals("zh-TW", AppLocales.toLocaleList("zh_Hant").toLanguageTags())
+        assertEquals("en-US", AppLocales.toLocaleList("en-GB").toLanguageTags())
     }
 
     @Test

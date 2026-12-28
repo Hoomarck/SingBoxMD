@@ -1,9 +1,18 @@
 package io.github.hoomarck.singboxmd.ui
 
 import android.app.Activity
+import android.graphics.drawable.ColorDrawable
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.ContentTransform
+import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
@@ -56,18 +65,29 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.hoomarck.singboxmd.R
+import io.github.hoomarck.singboxmd.ui.components.AppUpdateDialog
 import io.github.hoomarck.singboxmd.ui.screens.ActivityScreen
 import io.github.hoomarck.singboxmd.ui.screens.BackupConflictDialog
+import io.github.hoomarck.singboxmd.ui.screens.OverviewFabSize
 import io.github.hoomarck.singboxmd.ui.screens.OverviewScreen
 import io.github.hoomarck.singboxmd.ui.screens.SettingsDetailScreen
 import io.github.hoomarck.singboxmd.ui.screens.SettingsScreen
@@ -75,6 +95,7 @@ import io.github.hoomarck.singboxmd.ui.screens.SubscriptionsScreen
 import io.github.hoomarck.singboxmd.ui.theme.SingboxMdTheme
 import io.github.hoomarck.singboxmd.ui.theme.Spacing
 import io.github.hoomarck.singboxmd.ui.theme.ThemePolicy
+import kotlin.math.roundToInt
 
 private data class TabSpec(
     val tab: AppTab,
@@ -94,27 +115,31 @@ fun SingboxMdApp(controller: AppController) {
     val shared by controller.shared.collectAsStateWithLifecycle()
     val android by controller.android.collectAsStateWithLifecycle()
     val darkTheme = ThemePolicy.isDark(android.themeMode, isSystemInDarkTheme())
-    val view = LocalView.current
-    if (!view.isInEditMode) {
-        SideEffect {
-            val window = (view.context as? Activity)?.window ?: return@SideEffect
-            val controllerCompat = WindowCompat.getInsetsController(window, view)
-            controllerCompat.isAppearanceLightStatusBars = !darkTheme
-            controllerCompat.isAppearanceLightNavigationBars = !darkTheme
-        }
-    }
 
     SingboxMdTheme(
         darkTheme = darkTheme,
         dynamicColor = android.dynamicColor,
-    ) {
+        themeSeed = android.themeSeed,
+        customThemeColor = android.customThemeColor,
+    ) { colorScheme ->
+        val view = LocalView.current
+        if (!view.isInEditMode) {
+            SideEffect {
+                val window = (view.context as? Activity)?.window ?: return@SideEffect
+                window.setBackgroundDrawable(ColorDrawable(colorScheme.surface.toArgb()))
+                val controllerCompat = WindowCompat.getInsetsController(window, view)
+                controllerCompat.isAppearanceLightStatusBars = !darkTheme
+                controllerCompat.isAppearanceLightNavigationBars = !darkTheme
+            }
+        }
         val resources = LocalResources.current
+        val context = LocalContext.current
         val snackbarHostState = remember { SnackbarHostState() }
         val tabStateHolder = rememberSaveableStateHolder()
         var tab by rememberSaveable { mutableStateOf(AppTab.OVERVIEW) }
-        var detail by rememberSaveable { mutableStateOf<SettingsDetail?>(null) }
         val backupConflict by controller.backupConflict.collectAsStateWithLifecycle()
         val backupBusy by controller.backupBusy.collectAsStateWithLifecycle()
+        val updateDialog by controller.updateDialog.collectAsStateWithLifecycle()
 
         LaunchedEffect(controller) {
             controller.notices.collect { notice ->
@@ -130,7 +155,18 @@ fun SingboxMdApp(controller: AppController) {
             }
         }
 
-        BackHandler(enabled = detail != null) { detail = null }
+        // Detail back stack of (owning tab, detail) pairs. Keeping the underlying tab
+        // shell in composition preserves tab scroll state and the bottom capsule.
+        var detailStack by rememberSaveable { mutableStateOf<List<Pair<AppTab, SettingsDetail>>>(emptyList()) }
+        val motion = MaterialTheme.motionScheme
+        val popDetail: () -> Unit = {
+            if (detailStack.isNotEmpty()) detailStack = detailStack.dropLast(1)
+        }
+        val openDetail: (AppTab, SettingsDetail) -> Unit = { owner, target ->
+            detailStack = detailStack + (owner to target)
+        }
+
+        BackHandler(enabled = detailStack.isNotEmpty()) { popDetail() }
 
         BoxWithConstraints(
             modifier = Modifier
@@ -138,41 +174,109 @@ fun SingboxMdApp(controller: AppController) {
                 .background(MaterialTheme.colorScheme.surface),
         ) {
             val compact = maxWidth < 600.dp
-            val activeDetail = detail
-            if (activeDetail != null) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
-                        .navigationBarsPadding()
-                        .imePadding(),
-                    contentAlignment = Alignment.TopCenter,
-                ) {
-                    SettingsDetailScreen(
+            val activeDetail = detailStack.lastOrNull()?.second
+            val detailOpen = activeDetail != null
+            val shellExitFraction = sharedAxisFractions(forward = true).exitOffsetFraction
+            val density = LocalDensity.current
+            val containerWidthPx = with(density) { maxWidth.toPx() }
+            val shellOffsetX by animateFloatAsState(
+                targetValue = if (detailOpen) containerWidthPx * shellExitFraction else 0f,
+                animationSpec = motion.defaultSpatialSpec(),
+                label = "shell-axis-offset",
+            )
+            val shellAlpha by animateFloatAsState(
+                targetValue = if (detailOpen) 0f else 1f,
+                animationSpec = motion.defaultEffectsSpec(),
+                label = "shell-axis-alpha",
+            )
+
+            // Persistent shell shifts -10% and fades out underneath the incoming page;
+            // on back it slides from -10% back to 0 while fading in.
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        translationX = shellOffsetX
+                        alpha = shellAlpha
+                    },
+            ) {
+                if (compact) {
+                    CompactShell(
                         controller = controller,
-                        detail = activeDetail,
-                        onBack = { detail = null },
-                        modifier = Modifier.widthIn(max = 960.dp).fillMaxSize(),
+                        tab = tab,
+                        stateHolder = tabStateHolder,
+                        onSelectTab = { if (!detailOpen) tab = it },
+                        onOpenSubscriptions = { if (!detailOpen) tab = AppTab.SUBSCRIPTIONS },
+                        onOpenDetail = { openDetail(tab, it) },
+                    )
+                } else {
+                    WideShell(
+                        controller = controller,
+                        tab = tab,
+                        stateHolder = tabStateHolder,
+                        onSelectTab = { if (!detailOpen) tab = it },
+                        onOpenSubscriptions = { if (!detailOpen) tab = AppTab.SUBSCRIPTIONS },
+                        onOpenDetail = { openDetail(tab, it) },
                     )
                 }
-            } else if (compact) {
-                CompactShell(
-                    controller = controller,
-                    tab = tab,
-                    stateHolder = tabStateHolder,
-                    onSelectTab = { tab = it },
-                    onOpenSubscriptions = { tab = AppTab.SUBSCRIPTIONS },
-                    onOpenDetail = { detail = it },
-                )
-            } else {
-                WideShell(
-                    controller = controller,
-                    tab = tab,
-                    stateHolder = tabStateHolder,
-                    onSelectTab = { tab = it },
-                    onOpenSubscriptions = { tab = AppTab.SUBSCRIPTIONS },
-                    onOpenDetail = { detail = it },
-                )
+            }
+
+            // Settings subpages use Android native Material 3 Shared Axis X transitions
+            // driven exclusively by MaterialTheme.motionScheme spatial/effects specs.
+            AnimatedContent(
+                targetState = detailStack,
+                modifier = Modifier.fillMaxSize(),
+                transitionSpec = {
+                    val forward = isForwardDetailNavigation(initialState.size, targetState.size)
+                    val axis = sharedAxisFractions(forward)
+                    val spatial = motion.defaultSpatialSpec<IntOffset>()
+                    val effects = motion.defaultEffectsSpec<Float>()
+                    ContentTransform(
+                        targetContentEnter = (
+                            slideInHorizontally(animationSpec = spatial) { width ->
+                                (width * axis.enterOffsetFraction).roundToInt()
+                            } + fadeIn(animationSpec = effects)
+                        ),
+                        initialContentExit = (
+                            slideOutHorizontally(animationSpec = spatial) { width ->
+                                (width * axis.exitOffsetFraction).roundToInt()
+                            } + fadeOut(animationSpec = effects)
+                        ),
+                        targetContentZIndex = axis.targetContentZIndex,
+                        sizeTransform = SizeTransform(clip = false),
+                    )
+                },
+                label = "settings-detail-shared-axis-x",
+                contentKey = { stack -> stack.size },
+            ) { stack ->
+                if (stack.isNotEmpty()) {
+                    val currentDetail = stack.last().second
+                    // Non-Dialog opaque Surface: status/navigation icon contrast follows
+                    // the Activity theme cleanly in both light and dark modes.
+                    Surface(
+                        modifier = Modifier.fillMaxSize(),
+                        color = MaterialTheme.colorScheme.surface,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+                                .navigationBarsPadding()
+                                .imePadding(),
+                            contentAlignment = Alignment.TopCenter,
+                        ) {
+                            SettingsDetailScreen(
+                                controller = controller,
+                                detail = currentDetail,
+                                onBack = popDetail,
+                                onOpenDetail = { next -> openDetail(tab, next) },
+                                modifier = Modifier.widthIn(max = 960.dp).fillMaxSize(),
+                            )
+                        }
+                    }
+                } else {
+                    Spacer(Modifier.fillMaxSize())
+                }
             }
 
             SnackbarHost(
@@ -184,7 +288,14 @@ fun SingboxMdApp(controller: AppController) {
                     .padding(
                         start = Spacing.md,
                         end = Spacing.md,
-                        bottom = if (activeDetail == null && compact && maxWidth < 600.dp) 92.dp else Spacing.md,
+                        bottom = when {
+                            activeDetail != null -> Spacing.md
+                            compact && maxWidth < 600.dp && tab == AppTab.OVERVIEW ->
+                                // Keep transient messages above both the FAB and its 16dp gap.
+                                Spacing.sm + 80.dp + Spacing.md + OverviewFabSize + Spacing.sm
+                            compact && maxWidth < 600.dp -> 92.dp
+                            else -> Spacing.md
+                        },
                     ),
             )
         }
@@ -201,6 +312,22 @@ fun SingboxMdApp(controller: AppController) {
                 onDismiss = controller::dismissBackupConflict,
             )
         }
+        if (backupConflict == null) {
+            updateDialog?.let { update ->
+                AppUpdateDialog(
+                    update = update,
+                    currentVersion = controller.appVersion,
+                    onDownload = {
+                        if (openExternalUrl(context, update.releaseUrl)) {
+                            controller.dismissUpdateDialog()
+                        } else {
+                            controller.notify(R.string.notice_open_link_failed)
+                        }
+                    },
+                    onLater = controller::dismissUpdateDialog,
+                )
+            }
+        }
     }
 }
 
@@ -215,6 +342,7 @@ private fun CompactShell(
 ) {
     val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     val contentBottom = navBarBottom + 116.dp
+    val fabBottom = navBarBottom + Spacing.sm + 76.dp + Spacing.md
     Box(modifier = Modifier.fillMaxSize()) {
         Box(
             modifier = Modifier
@@ -227,6 +355,8 @@ private fun CompactShell(
                 tab = tab,
                 stateHolder = stateHolder,
                 contentBottom = contentBottom,
+                overviewFabBottomPadding = fabBottom,
+                overviewFabEndPadding = Spacing.md,
                 onOpenSubscriptions = onOpenSubscriptions,
                 onOpenDetail = onOpenDetail,
             )
@@ -271,7 +401,7 @@ private fun WideShell(
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
-                        painter = painterResource(R.drawable.ic_shield),
+                        painter = painterResource(R.drawable.ic_whale_brand),
                         contentDescription = null,
                         modifier = Modifier.size(24.dp),
                     )
@@ -311,6 +441,8 @@ private fun WideShell(
                     tab = tab,
                     stateHolder = stateHolder,
                     contentBottom = Spacing.xl,
+                    overviewFabBottomPadding = Spacing.lg,
+                    overviewFabEndPadding = Spacing.md,
                     onOpenSubscriptions = onOpenSubscriptions,
                     onOpenDetail = onOpenDetail,
                 )
@@ -324,33 +456,55 @@ private fun TabContent(
     controller: AppController,
     tab: AppTab,
     stateHolder: androidx.compose.runtime.saveable.SaveableStateHolder,
-    contentBottom: androidx.compose.ui.unit.Dp,
+    contentBottom: Dp,
+    overviewFabBottomPadding: Dp,
+    overviewFabEndPadding: Dp,
     onOpenSubscriptions: () -> Unit,
     onOpenDetail: (SettingsDetail) -> Unit,
 ) {
-    stateHolder.SaveableStateProvider(tab.name) {
-        when (tab) {
-        AppTab.OVERVIEW -> OverviewScreen(
-            controller = controller,
-            contentBottomPadding = contentBottom,
-            onOpenSubscriptions = onOpenSubscriptions,
-        )
-
-        AppTab.SUBSCRIPTIONS -> SubscriptionsScreen(
-            controller = controller,
-            contentBottomPadding = contentBottom,
-        )
-
-        AppTab.ACTIVITY -> ActivityScreen(
-            controller = controller,
-            contentBottomPadding = contentBottom,
-        )
-
-            AppTab.SETTINGS -> SettingsScreen(
-                controller = controller,
-                contentBottomPadding = contentBottom,
-                onOpenDetail = onOpenDetail,
+    val motion = MaterialTheme.motionScheme
+    AnimatedContent(
+        targetState = tab,
+        modifier = Modifier.fillMaxSize(),
+        transitionSpec = {
+            ContentTransform(
+                targetContentEnter = fadeIn(animationSpec = motion.defaultEffectsSpec()) +
+                    scaleIn(initialScale = 0.96f, animationSpec = motion.fastSpatialSpec()),
+                initialContentExit = fadeOut(animationSpec = motion.fastEffectsSpec()),
+                sizeTransform = null,
             )
+        },
+        contentKey = { it },
+        label = "top-tab-fade-through",
+    ) { targetTab ->
+        // Keep each tab's own saveable state inside the animated content, keyed by the
+        // transition's target rather than the outer selection, so the exiting page stays intact.
+        stateHolder.SaveableStateProvider(targetTab.name) {
+            when (targetTab) {
+                AppTab.OVERVIEW -> OverviewScreen(
+                    controller = controller,
+                    contentBottomPadding = contentBottom,
+                    onOpenSubscriptions = onOpenSubscriptions,
+                    floatingActionBottomPadding = overviewFabBottomPadding,
+                    floatingActionEndPadding = overviewFabEndPadding,
+                )
+
+                AppTab.SUBSCRIPTIONS -> SubscriptionsScreen(
+                    controller = controller,
+                    contentBottomPadding = contentBottom,
+                )
+
+                AppTab.ACTIVITY -> ActivityScreen(
+                    controller = controller,
+                    contentBottomPadding = contentBottom,
+                )
+
+                AppTab.SETTINGS -> SettingsScreen(
+                    controller = controller,
+                    contentBottomPadding = contentBottom,
+                    onOpenDetail = onOpenDetail,
+                )
+            }
         }
     }
 }
@@ -366,88 +520,111 @@ private fun FloatingBottomBar(
     selected: AppTab,
     onSelect: (AppTab) -> Unit,
     modifier: Modifier = Modifier,
+    onHeightChanged: (Dp) -> Unit = {},
 ) {
     val motion = MaterialTheme.motionScheme
+    val density = LocalDensity.current
+    val pillDirection = if (LocalLayoutDirection.current == LayoutDirection.Rtl) -1f else 1f
+    // Keep the animated index as State and read it only inside graphicsLayer: the slide then
+    // invalidates the layer, not the composition, on every animation frame.
+    val pillIndex = animateFloatAsState(
+        targetValue = Tabs.indexOfFirst { it.tab == selected }.coerceAtLeast(0).toFloat(),
+        animationSpec = motion.fastSpatialSpec(),
+        label = "floating-nav-pill-index",
+    )
     Surface(
-        modifier = modifier,
+        modifier = modifier.onSizeChanged { layout ->
+            onHeightChanged(with(density) { layout.height.toDp() })
+        },
         shape = CircleShape,
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         contentColor = MaterialTheme.colorScheme.onSurface,
-        tonalElevation = 3.dp,
-        shadowElevation = 6.dp,
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
     ) {
-        Row(
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(Spacing.xs)
-                .selectableGroup(),
-            verticalAlignment = Alignment.CenterVertically,
+                .padding(Spacing.xs),
         ) {
-            for (item in Tabs) {
-                val isSelected = selected == item.tab
-                val label = stringResource(item.labelRes)
-                val background by animateColorAsState(
-                    targetValue = if (isSelected) {
-                        MaterialTheme.colorScheme.secondaryContainer
-                    } else {
-                        MaterialTheme.colorScheme.surfaceContainerHigh
-                    },
-                    animationSpec = motion.defaultSpatialSpec(),
-                    label = "floating-nav-bg",
-                )
-                val foreground by animateColorAsState(
-                    targetValue = if (isSelected) {
-                        MaterialTheme.colorScheme.onSecondaryContainer
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    },
-                    animationSpec = motion.defaultSpatialSpec(),
-                    label = "floating-nav-fg",
-                )
-                val iconScale by animateFloatAsState(
-                    targetValue = if (isSelected) 1.1f else 1f,
-                    animationSpec = motion.defaultSpatialSpec(),
-                    label = "floating-nav-scale",
-                )
+            // Shared indicator underneath the row: it stretches with large-font row height and
+            // translates across four equal slots (negated for RTL).
+            Box(modifier = Modifier.matchParentSize()) {
                 Box(
                     modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 56.dp)
+                        .fillMaxHeight()
+                        .fillMaxWidth(1f / Tabs.size)
+                        .graphicsLayer {
+                            translationX = pillIndex.value * size.width * pillDirection
+                        }
                         .clip(CircleShape)
-                        .background(background)
-                        .selectable(
-                            selected = isSelected,
-                            role = Role.Tab,
-                            onClick = { onSelect(item.tab) },
-                        )
-                        .padding(horizontal = Spacing.xxs, vertical = Spacing.xs),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    CompositionLocalProvider(
-                        androidx.compose.material3.LocalContentColor provides foreground,
+                        .background(MaterialTheme.colorScheme.secondaryContainer),
+                )
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .selectableGroup(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                for (item in Tabs) {
+                    val isSelected = selected == item.tab
+                    val label = stringResource(item.labelRes)
+                    val foreground by animateColorAsState(
+                        targetValue = if (isSelected) {
+                            MaterialTheme.colorScheme.onSecondaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.onSurface
+                        },
+                        animationSpec = motion.fastEffectsSpec(),
+                        label = "floating-nav-fg",
+                    )
+                    val iconScale by animateFloatAsState(
+                        targetValue = if (isSelected) 1.08f else 1f,
+                        animationSpec = motion.fastSpatialSpec(),
+                        label = "floating-nav-scale",
+                    )
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 60.dp)
+                            .clip(CircleShape)
+                            .selectable(
+                                selected = isSelected,
+                                role = Role.Tab,
+                                onClick = { onSelect(item.tab) },
+                            )
+                            .padding(horizontal = Spacing.xxs, vertical = Spacing.xs),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        CompositionLocalProvider(
+                            androidx.compose.material3.LocalContentColor provides foreground,
                         ) {
-                            Icon(
-                                painter = painterResource(item.iconRes),
-                                contentDescription = null,
-                                tint = foreground,
-                                modifier = Modifier
-                                    .size(22.dp)
-                                    .graphicsLayer {
-                                        scaleX = iconScale
-                                        scaleY = iconScale
-                                    },
-                            )
-                            Text(
-                                text = label,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = foreground,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Icon(
+                                    painter = painterResource(item.iconRes),
+                                    contentDescription = null,
+                                    tint = foreground,
+                                    modifier = Modifier
+                                        .size(24.dp)
+                                        .graphicsLayer {
+                                            scaleX = iconScale
+                                            scaleY = iconScale
+                                        },
+                                )
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                    ),
+                                    color = foreground,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                     }
                 }

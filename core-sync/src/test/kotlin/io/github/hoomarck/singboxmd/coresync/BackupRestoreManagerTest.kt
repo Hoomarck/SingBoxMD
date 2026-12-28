@@ -133,7 +133,8 @@ class BackupRestoreManagerTest {
             setOf(
                 "perAppProxyMode", "perAppProxyPackages", "dynamicColor", "tunMtu", "tunStack",
                 "tunAutoRoute", "tunStrictRoute", "localProxyEnabled", "localProxyPort", "themeMode",
-                "webDavUrl", "webDavUsername", "webDavPassword",
+                "themeSeed", "customThemeColor",
+                "webDavUrl", "webDavUsername", "webDavPassword", "autoCheckAppUpdate",
             ),
             raw.keys,
         )

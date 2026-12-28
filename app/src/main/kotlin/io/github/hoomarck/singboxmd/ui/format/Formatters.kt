@@ -55,13 +55,3 @@ fun formatDateTime(raw: String?, zone: ZoneId = ZoneId.systemDefault()): String?
         Instant.parse(text).atZone(zone).format(DATE_TIME_FORMATTER)
     }.getOrElse { text }
 }
-
-/** Latency quality buckets use only theme tokens at the call site. */
-enum class LatencyBucket { GOOD, FAIR, POOR, UNKNOWN }
-
-fun latencyBucket(delayMs: Int): LatencyBucket = when {
-    delayMs <= 0 -> LatencyBucket.UNKNOWN
-    delayMs < 200 -> LatencyBucket.GOOD
-    delayMs < 500 -> LatencyBucket.FAIR
-    else -> LatencyBucket.POOR
-}

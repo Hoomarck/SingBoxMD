@@ -21,6 +21,55 @@ object ThemeMode {
     }
 }
 
+/** Android-local preset theme seeds; never written to Windows shared app_settings.json. */
+object ThemeSeedPreset {
+    const val PURPLE: String = "purple"
+    const val PINK: String = "pink"
+    const val BLUE: String = "blue"
+    const val PINE: String = "pine"
+    const val CUSTOM: String = "custom"
+
+    const val DEFAULT_CUSTOM_HEX: String = "#6750A4"
+    const val BLUE_SEED_HEX: String = "#3964FE"
+    const val PINK_SEED_HEX: String = "#D85C8A"
+    const val PINE_SEED_HEX: String = "#2B6E4F"
+
+    val ALL: List<String> = listOf(PURPLE, PINK, BLUE, PINE, CUSTOM)
+
+    fun normalize(raw: String?): String = when (raw?.trim()?.lowercase(Locale.ROOT)) {
+        PINK -> PINK
+        BLUE -> BLUE
+        PINE -> PINE
+        CUSTOM -> CUSTOM
+        else -> PURPLE
+    }
+
+    private fun isHexDigit(char: Char): Boolean =
+        (char in '0'..'9') || (char in 'a'..'f') || (char in 'A'..'F')
+
+    /** True only for an exact "#RRGGBB" string (leading '#' required). */
+    fun isValidCustomHex(raw: String?): Boolean {
+        val value = raw?.trim() ?: return false
+        return value.length == 7 && value[0] == '#' && value.substring(1).all(::isHexDigit)
+    }
+
+    fun normalizeCustomHex(raw: String?): String =
+        if (isValidCustomHex(raw)) {
+            raw!!.trim().uppercase(Locale.ROOT)
+        } else {
+            DEFAULT_CUSTOM_HEX
+        }
+
+    /** Seed hex used to derive a non-purple static scheme. */
+    fun seedHex(seed: String?, customHex: String?): String = when (normalize(seed)) {
+        PINK -> PINK_SEED_HEX
+        BLUE -> BLUE_SEED_HEX
+        PINE -> PINE_SEED_HEX
+        CUSTOM -> normalizeCustomHex(customHex)
+        else -> DEFAULT_CUSTOM_HEX
+    }
+}
+
 /** Android-only TUN stack selection stored in [AndroidSettings.tunStack]. */
 object TunStackMode {
     const val GVISOR: String = "gvisor"
@@ -47,7 +96,9 @@ data class AndroidSettings(
     /** One of [PerAppProxyMode.OFF], [PerAppProxyMode.ALLOW] or [PerAppProxyMode.DISALLOW]. */
     @SerialName("perAppProxyMode") val perAppProxyMode: String = PerAppProxyMode.OFF,
     @SerialName("perAppProxyPackages") val perAppProxyPackages: Set<String> = emptySet(),
-    @SerialName("dynamicColor") val dynamicColor: Boolean = true,
+    @SerialName("dynamicColor") val dynamicColor: Boolean = false,
+    @SerialName("themeSeed") val themeSeed: String = ThemeSeedPreset.PURPLE,
+    @SerialName("customThemeColor") val customThemeColor: String = ThemeSeedPreset.DEFAULT_CUSTOM_HEX,
     @SerialName("tunMtu") val tunMtu: Int = 9000,
     /** One of [TunStackMode.GVISOR], [TunStackMode.MIXED] or [TunStackMode.SYSTEM]. */
     @SerialName("tunStack") val tunStack: String = TunStackMode.GVISOR,
@@ -61,6 +112,8 @@ data class AndroidSettings(
     @SerialName("webDavUrl") val webDavUrl: String = "",
     @SerialName("webDavUsername") val webDavUsername: String = "",
     @SerialName("webDavPassword") val webDavPassword: String = "",
+    /** Android-local update preference; never part of the Windows shared settings. */
+    @SerialName("autoCheckAppUpdate") val autoCheckAppUpdate: Boolean = true,
 ) {
     /**
      * Restored/imported JSON is untrusted input. Keep every persisted value in
@@ -72,6 +125,8 @@ data class AndroidSettings(
             it == PerAppProxyMode.OFF || it == PerAppProxyMode.ALLOW || it == PerAppProxyMode.DISALLOW
         } ?: PerAppProxyMode.OFF,
         perAppProxyPackages = perAppProxyPackages.filter { it.isNotBlank() }.toSet(),
+        themeSeed = ThemeSeedPreset.normalize(themeSeed),
+        customThemeColor = ThemeSeedPreset.normalizeCustomHex(customThemeColor),
         tunMtu = tunMtu.takeIf { it in 576..65535 } ?: 9000,
         tunStack = TunStackMode.normalize(tunStack),
         localProxyPort = localProxyPort.takeIf { it in 1024..65535 } ?: 7890,

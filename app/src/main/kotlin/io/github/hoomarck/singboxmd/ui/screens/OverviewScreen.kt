@@ -10,14 +10,17 @@ import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -32,20 +35,23 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Button
+import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.WavyProgressIndicatorDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -56,16 +62,30 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.hoomarck.singboxmd.R
@@ -79,19 +99,68 @@ import io.github.hoomarck.singboxmd.net.ConnectivityResult
 import io.github.hoomarck.singboxmd.net.ExitIpInfo
 import io.github.hoomarck.singboxmd.net.ProxyProbeStatus
 import io.github.hoomarck.singboxmd.ui.AppController
+import io.github.hoomarck.singboxmd.ui.AppLocales
 import io.github.hoomarck.singboxmd.ui.components.AppCard
 import io.github.hoomarck.singboxmd.ui.components.AppDivider
-import io.github.hoomarck.singboxmd.ui.components.ConnectedButtonGroup
 import io.github.hoomarck.singboxmd.ui.components.PageHeading
 import io.github.hoomarck.singboxmd.ui.components.ReloadBanner
 import io.github.hoomarck.singboxmd.ui.components.SectionHeader
 import io.github.hoomarck.singboxmd.ui.components.SegmentOption
 import io.github.hoomarck.singboxmd.ui.components.SmallStatusPill
 import io.github.hoomarck.singboxmd.ui.format.formatBytes
-import io.github.hoomarck.singboxmd.ui.format.formatDateTime
 import io.github.hoomarck.singboxmd.ui.format.formatExpiry
 import io.github.hoomarck.singboxmd.ui.format.trafficSummary
 import io.github.hoomarck.singboxmd.ui.theme.Spacing
+
+/** Shared with the app shell so list padding and the floating action stay in lockstep. */
+internal val OverviewFabSize: Dp = 72.dp
+
+private val OverviewFabBottomGap: Dp = 16.dp
+private val BentoGap: Dp = 3.dp
+private val DashboardCardPadding: Dp = 20.dp
+
+private val BentoOuterCorner: Dp = 24.dp
+private val BentoInnerCorner: Dp = 6.dp
+private val BentoTopStartShape = RoundedCornerShape(
+    topStart = BentoOuterCorner,
+    topEnd = BentoInnerCorner,
+    bottomStart = BentoInnerCorner,
+    bottomEnd = BentoInnerCorner,
+)
+private val BentoTopEndShape = RoundedCornerShape(
+    topStart = BentoInnerCorner,
+    topEnd = BentoOuterCorner,
+    bottomStart = BentoInnerCorner,
+    bottomEnd = BentoInnerCorner,
+)
+private val BentoBottomStartShape = RoundedCornerShape(
+    topStart = BentoInnerCorner,
+    topEnd = BentoInnerCorner,
+    bottomStart = BentoOuterCorner,
+    bottomEnd = BentoInnerCorner,
+)
+private val BentoBottomEndShape = RoundedCornerShape(
+    topStart = BentoInnerCorner,
+    topEnd = BentoInnerCorner,
+    bottomStart = BentoInnerCorner,
+    bottomEnd = BentoOuterCorner,
+)
+
+// Stable shapes: each latency block keeps one allocation for the life of the process.
+private val LatencyMinHeight: Dp = 56.dp
+private val LatencyStartShape = RoundedCornerShape(
+    topStart = 20.dp,
+    bottomStart = 20.dp,
+    topEnd = 4.dp,
+    bottomEnd = 4.dp,
+)
+private val LatencyMiddleShape = RoundedCornerShape(4.dp)
+private val LatencyEndShape = RoundedCornerShape(
+    topStart = 4.dp,
+    bottomStart = 4.dp,
+    topEnd = 20.dp,
+    bottomEnd = 20.dp,
+)
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -100,12 +169,14 @@ fun OverviewScreen(
     contentBottomPadding: Dp,
     onOpenSubscriptions: () -> Unit,
     modifier: Modifier = Modifier,
+    floatingActionBottomPadding: Dp = Spacing.md,
+    floatingActionEndPadding: Dp = Spacing.md,
 ) {
     val context = LocalContext.current
     val connection by controller.client.connection.collectAsStateWithLifecycle()
     val status by controller.client.status.collectAsStateWithLifecycle()
     val clashModes by controller.client.clashModes.collectAsStateWithLifecycle()
-    val activeConnections by controller.client.connections.collectAsStateWithLifecycle()
+    val groups by controller.client.groups.collectAsStateWithLifecycle()
     val profiles by controller.profiles.collectAsStateWithLifecycle()
     val activeId by controller.activeProfileId.collectAsStateWithLifecycle()
     val shared by controller.shared.collectAsStateWithLifecycle()
@@ -115,6 +186,7 @@ fun OverviewScreen(
     val connectivityResult by controller.connectivityResult.collectAsStateWithLifecycle()
     val connectivityChecking by controller.connectivityChecking.collectAsStateWithLifecycle()
     val connectivityIpMasked by controller.connectivityIpMasked.collectAsStateWithLifecycle()
+    val connected = running && connection == CoreConnectionState.CONNECTED
 
     val vpnLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
@@ -142,58 +214,46 @@ fun OverviewScreen(
             launchVpn()
         }
     }
+    val lastErrorMessage = lastError
 
-    LazyColumn(
-        modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(
-            start = Spacing.md,
-            end = Spacing.md,
-            top = Spacing.md,
-            bottom = contentBottomPadding,
-        ),
-        verticalArrangement = Arrangement.spacedBy(Spacing.md),
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.surface),
     ) {
-        item(key = "heading") {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                PageHeading(
-                    title = stringResource(R.string.overview_title),
-                    supporting = stringResource(R.string.overview_subtitle),
-                    modifier = Modifier.weight(1f),
-                )
-                val statusText = when {
-                    running && connection == CoreConnectionState.CONNECTED -> stringResource(R.string.status_connected)
-                    running -> stringResource(R.string.status_connecting)
-                    else -> stringResource(R.string.status_disconnected)
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(
+                start = Spacing.md,
+                end = Spacing.md,
+                top = Spacing.md,
+                bottom = contentBottomPadding,
+            ),
+            verticalArrangement = Arrangement.spacedBy(Spacing.md),
+        ) {
+            item(key = "heading") {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    PageHeading(
+                        title = stringResource(R.string.overview_title),
+                        modifier = Modifier.weight(1f),
+                    )
+                    ConnectionStatusPill(running = running, connected = connected)
                 }
-                SmallStatusPill(
-                    text = statusText,
-                    containerColor = if (running) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
-                    contentColor = if (running) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
-                )
             }
-        }
-        if (reloadNeeded) {
-            item(key = "reload_banner") {
-                ReloadBanner(onReload = controller::reloadCore)
+            if (reloadNeeded) {
+                item(key = "reload_banner") {
+                    ReloadBanner(onReload = controller::reloadCore)
+                }
             }
-        }
-        item(key = "power") {
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(Spacing.sm),
-            ) {
-                MorphingPowerButton(
-                    running = running,
-                    connected = connection == CoreConnectionState.CONNECTED,
-                    onClick = requestToggle,
-                )
-                val lastErrorMessage = lastError
-                if (!lastErrorMessage.isNullOrBlank()) {
+            if (!lastErrorMessage.isNullOrBlank()) {
+                item(key = "error_notice") {
                     Surface(
+                        modifier = Modifier.fillMaxWidth(),
                         shape = MaterialTheme.shapes.large,
                         color = MaterialTheme.colorScheme.errorContainer,
                         contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                        tonalElevation = 0.dp,
+                        shadowElevation = 0.dp,
                     ) {
                         Text(
                             text = if (lastErrorMessage == io.github.hoomarck.singboxmd.ipc.LibboxClient.VPN_PERMISSION_REQUIRED) {
@@ -207,70 +267,96 @@ fun OverviewScreen(
                     }
                 }
             }
-        }
-        item(key = "connectivity") {
-            ConnectivityCard(
-                result = connectivityResult,
-                checking = connectivityChecking,
-                ipMasked = connectivityIpMasked,
-                running = running,
-                onRefresh = controller::checkConnectivity,
-                onToggleMask = controller::toggleConnectivityIpMasked,
-                onEnableLocalProxy = controller::enableLocalProxyAndReload,
-                onCopyIp = { ip ->
-                    copyIpToClipboard(context, ip)
-                    controller.notify(R.string.notice_ip_copied)
-                },
-            )
-        }
-        item(key = "clash_mode") {
-            val modeSource = if (running && connection == CoreConnectionState.CONNECTED && clashModes.currentMode.isNotBlank()) {
-                clashModes.currentMode
-            } else {
-                shared.clashMode
-            }
-            val current = normalizeClashMode(
-                modeSource,
-                clashModes.modes,
-            )
-            AppCard(modifier = Modifier.fillMaxWidth()) {
-                Column(
-                    modifier = Modifier.padding(Spacing.md),
-                    verticalArrangement = Arrangement.spacedBy(Spacing.sm),
+            item(key = "clash_mode") {
+                val modeSource = if (connected && clashModes.currentMode.isNotBlank()) {
+                    clashModes.currentMode
+                } else {
+                    shared.clashMode
+                }
+                val current = normalizeClashMode(modeSource, clashModes.modes)
+                AppCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
                 ) {
-                    SectionHeader(
-                        title = stringResource(R.string.overview_mode_title),
-                        supporting = stringResource(R.string.overview_mode_supporting),
-                    )
-                    ConnectedButtonGroup(
-                        options = listOf(
-                            SegmentOption("rule", stringResource(R.string.mode_rule)),
-                            SegmentOption("global", stringResource(R.string.mode_global)),
-                            SegmentOption("direct", stringResource(R.string.mode_direct)),
-                        ),
-                        selected = current,
-                        onSelected = controller::setClashMode,
-                    )
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(DashboardCardPadding),
+                        verticalArrangement = Arrangement.spacedBy(Spacing.sm),
+                    ) {
+                        SectionHeader(title = stringResource(R.string.overview_mode_title))
+                        ExpressiveModeSwitcher(
+                            options = listOf(
+                                SegmentOption("rule", stringResource(R.string.mode_rule)),
+                                SegmentOption("global", stringResource(R.string.mode_global)),
+                                SegmentOption("direct", stringResource(R.string.mode_direct)),
+                            ),
+                            selected = current,
+                            onSelected = controller::setClashMode,
+                        )
+                    }
                 }
             }
+            item(key = "active_profile") {
+                val active = profiles.firstOrNull { it.id == activeId }
+                val effectiveClashMode = if (connected && clashModes.currentMode.isNotBlank()) {
+                    normalizeClashMode(clashModes.currentMode, clashModes.modes)
+                } else {
+                    normalizeClashMode(shared.clashMode, clashModes.modes)
+                }
+                val language = AppLocales.normalize(shared.language)
+                val countryText = NodeCountryResolver.resolveCountryLabel(
+                    clashMode = effectiveClashMode,
+                    running = running,
+                    groups = groups,
+                    proxyRegionIpv4 = connectivityResult?.proxy?.ipv4?.region,
+                    proxyRegionIpv6 = connectivityResult?.proxy?.ipv6?.region,
+                    lastSelectedNodes = shared.lastSelectedNodes,
+                    english = language == AppLocales.ENGLISH,
+                    traditional = language == AppLocales.TRADITIONAL_CHINESE,
+                )
+                ActiveSubscriptionCard(
+                    active = active,
+                    countryText = countryText,
+                    waveEnabled = connected,
+                    onManage = onOpenSubscriptions,
+                )
+            }
+            item(key = "metrics") {
+                RealtimeMetrics(
+                    running = running,
+                    connected = connected,
+                    downRate = status.downlinkBytesPerSecond,
+                    upRate = status.uplinkBytesPerSecond,
+                    totalDown = status.downlinkTotalBytes,
+                    totalUp = status.uplinkTotalBytes,
+                    memoryBytes = status.memoryBytes,
+                )
+            }
+            item(key = "connectivity") {
+                ConnectivityCard(
+                    result = connectivityResult,
+                    checking = connectivityChecking,
+                    ipMasked = connectivityIpMasked,
+                    running = running,
+                    onRefresh = controller::checkConnectivity,
+                    onToggleMask = controller::toggleConnectivityIpMasked,
+                    onEnableLocalProxy = controller::enableLocalProxyAndReload,
+                    onCopyIp = { ip ->
+                        copyIpToClipboard(context, ip)
+                        controller.notify(R.string.notice_ip_copied)
+                    },
+                )
+            }
         }
-        item(key = "active_profile") {
-            val active = profiles.firstOrNull { it.id == activeId }
-            ActiveSubscriptionCard(active = active, onManage = onOpenSubscriptions)
-        }
-        item(key = "metrics") {
-            RealtimeMetricsCard(
-                running = running,
-                connected = connection == CoreConnectionState.CONNECTED,
-                downRate = status.downlinkBytesPerSecond,
-                upRate = status.uplinkBytesPerSecond,
-                totalDown = status.downlinkTotalBytes,
-                totalUp = status.uplinkTotalBytes,
-                memoryBytes = status.memoryBytes,
-                connectionCount = activeConnections.size,
-                goroutines = status.goroutines,
-            )
-        }
+        VpnPlayStopFab(
+            running = running,
+            connected = connected,
+            onClick = requestToggle,
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(end = floatingActionEndPadding, bottom = floatingActionBottomPadding),
+        )
     }
 }
 
@@ -293,7 +379,8 @@ private fun ConnectivityCard(
 ) {
     val motion = MaterialTheme.motionScheme
     var expanded by rememberSaveable { mutableStateOf(false) }
-    val arrowRotation by animateFloatAsState(
+    // Read the animated value only while drawing, not on every animation frame in composition.
+    val arrowRotation = animateFloatAsState(
         targetValue = if (expanded) 180f else 0f,
         animationSpec = motion.fastSpatialSpec(),
         label = "connectivity-arrow",
@@ -315,7 +402,7 @@ private fun ConnectivityCard(
                     onClickLabel = stringResource(if (expanded) R.string.conn_collapse else R.string.conn_expand),
                     onClick = { expanded = !expanded },
                 )
-                .padding(Spacing.md),
+                .padding(DashboardCardPadding),
             verticalArrangement = Arrangement.spacedBy(Spacing.sm),
         ) {
             Row(
@@ -323,10 +410,8 @@ private fun ConnectivityCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
             ) {
-                Text(
-                    text = stringResource(R.string.conn_card_title),
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
+                SectionHeader(
+                    title = stringResource(R.string.conn_card_title),
                     modifier = Modifier.weight(1f),
                 )
                 Icon(
@@ -335,7 +420,7 @@ private fun ConnectivityCard(
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier
                         .size(24.dp)
-                        .graphicsLayer(rotationZ = arrowRotation),
+                        .graphicsLayer { rotationZ = arrowRotation.value },
                 )
                 IconButton(
                     onClick = onRefresh,
@@ -358,9 +443,15 @@ private fun ConnectivityCard(
                 }
             }
 
-            ConnectivitySummary(result = result, checking = checking)
+            LatencyCheckGroup(
+                googleMs = result?.googleMs,
+                githubMs = result?.githubMs,
+                cloudflareMs = result?.cloudflareMs,
+                pending = result == null && checking,
+            )
 
-            if (running && result?.proxyStatus == ProxyProbeStatus.LOCAL_PROXY_DISABLED) {
+            // Collapsed summary owns the compact prompt; the expanded proxy section owns the detailed one.
+            if (!expanded && running && result?.proxyStatus == ProxyProbeStatus.LOCAL_PROXY_DISABLED) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -437,81 +528,47 @@ private fun ConnectivityCard(
     }
 }
 
-@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-private fun ConnectivitySummary(
-    result: ConnectivityResult?,
-    checking: Boolean,
+private fun LatencyCheckGroup(
+    googleMs: Long?,
+    githubMs: Long?,
+    cloudflareMs: Long?,
+    pending: Boolean,
 ) {
-    val viaProxy = result?.proxyStatus == ProxyProbeStatus.AVAILABLE
-    val statusText = when {
-        result == null -> stringResource(if (checking) R.string.conn_checking else R.string.conn_not_checked)
-        result.proxyStatus == ProxyProbeStatus.AVAILABLE -> when {
-            result.direct.hasIp && result.proxy.hasIp -> stringResource(R.string.conn_updated)
-            result.direct.hasIp || result.proxy.hasIp -> stringResource(R.string.conn_partial)
-            else -> stringResource(R.string.conn_failed)
-        }
-        result.proxyStatus == ProxyProbeStatus.CORE_STOPPED -> {
-            if (result.direct.hasIp) stringResource(R.string.conn_core_stopped) else stringResource(R.string.conn_failed)
-        }
-        result.proxyStatus == ProxyProbeStatus.LOCAL_PROXY_DISABLED -> stringResource(R.string.conn_local_proxy_disabled)
-        else -> stringResource(R.string.conn_port_unreachable)
-    }
-    Column(verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
-        ) {
-            SmallStatusPill(
-                text = stringResource(if (viaProxy) R.string.conn_via_proxy else R.string.conn_via_direct),
-                containerColor = if (viaProxy) {
-                    MaterialTheme.colorScheme.primaryContainer
-                } else {
-                    MaterialTheme.colorScheme.secondaryContainer
-                },
-                contentColor = if (viaProxy) {
-                    MaterialTheme.colorScheme.onPrimaryContainer
-                } else {
-                    MaterialTheme.colorScheme.onSecondaryContainer
-                },
-            )
-            Text(
-                text = statusText,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(Spacing.xs)) {
-            LatencyPill(
-                label = stringResource(R.string.conn_google),
-                latencyMs = result?.googleMs,
-                pending = result == null && checking,
-                modifier = Modifier.weight(1f),
-            )
-            LatencyPill(
-                label = stringResource(R.string.conn_github),
-                latencyMs = result?.githubMs,
-                pending = result == null && checking,
-                modifier = Modifier.weight(1f),
-            )
-            LatencyPill(
-                label = stringResource(R.string.conn_cloudflare),
-                latencyMs = result?.cloudflareMs,
-                pending = result == null && checking,
-                modifier = Modifier.weight(1f),
-            )
-        }
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        LatencySegment(
+            label = stringResource(R.string.conn_google),
+            latencyMs = googleMs,
+            pending = pending,
+            shape = LatencyStartShape,
+            modifier = Modifier.weight(1f),
+        )
+        LatencySegment(
+            label = stringResource(R.string.conn_github),
+            latencyMs = githubMs,
+            pending = pending,
+            shape = LatencyMiddleShape,
+            modifier = Modifier.weight(1f),
+        )
+        LatencySegment(
+            label = stringResource(R.string.conn_cloudflare),
+            latencyMs = cloudflareMs,
+            pending = pending,
+            shape = LatencyEndShape,
+            modifier = Modifier.weight(1f),
+        )
     }
 }
 
 @Composable
-private fun LatencyPill(
+private fun LatencySegment(
     label: String,
     latencyMs: Long?,
     pending: Boolean,
+    shape: Shape,
     modifier: Modifier = Modifier,
 ) {
     val valueText = when {
@@ -519,35 +576,48 @@ private fun LatencyPill(
         latencyMs < 0 -> stringResource(R.string.conn_timeout)
         else -> stringResource(R.string.conn_latency_ms, latencyMs)
     }
-    val valueColor = when {
-        latencyMs == null -> MaterialTheme.colorScheme.onSurfaceVariant
-        latencyMs < 0 -> MaterialTheme.colorScheme.error
-        latencyMs < 250 -> MaterialTheme.colorScheme.primary
-        else -> MaterialTheme.colorScheme.tertiary
-    }
     Surface(
-        modifier = modifier.heightIn(min = 52.dp),
-        shape = CircleShape,
+        modifier = modifier.heightIn(min = LatencyMinHeight),
+        shape = shape,
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         contentColor = MaterialTheme.colorScheme.onSurface,
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
     ) {
         Column(
-            modifier = Modifier.padding(horizontal = Spacing.xs, vertical = Spacing.xs),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 2.dp, vertical = Spacing.xs),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(Spacing.xxs),
         ) {
             Text(
                 text = label,
-                style = MaterialTheme.typography.labelSmall,
+                style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
+                softWrap = false,
                 overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center,
+                autoSize = TextAutoSize.StepBased(
+                    minFontSize = 7.sp,
+                    maxFontSize = 12.sp,
+                    stepSize = 1.sp,
+                ),
             )
             Text(
                 text = valueText,
-                style = MaterialTheme.typography.labelLarge,
-                color = valueColor,
+                style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"),
+                color = MaterialTheme.colorScheme.onSurface,
                 maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center,
+                autoSize = TextAutoSize.StepBased(
+                    minFontSize = 8.sp,
+                    maxFontSize = 16.sp,
+                    stepSize = 1.sp,
+                ),
             )
         }
     }
@@ -753,187 +823,388 @@ private fun ExitIpRow(
     }
 }
 
+@Composable
+private fun ConnectionStatusPill(running: Boolean, connected: Boolean) {
+    val state = when {
+        connected -> ConnectionBadgeState.CONNECTED
+        running -> ConnectionBadgeState.CONNECTING
+        else -> ConnectionBadgeState.DISCONNECTED
+    }
+    val motion = MaterialTheme.motionScheme
+    val container by animateColorAsState(
+        targetValue = when (state) {
+            ConnectionBadgeState.DISCONNECTED -> MaterialTheme.colorScheme.surfaceContainerHighest
+            ConnectionBadgeState.CONNECTING -> MaterialTheme.colorScheme.tertiaryContainer
+            ConnectionBadgeState.CONNECTED -> MaterialTheme.colorScheme.primary
+        },
+        animationSpec = motion.defaultEffectsSpec(),
+        label = "connection-badge-container",
+    )
+    val content by animateColorAsState(
+        targetValue = when (state) {
+            ConnectionBadgeState.DISCONNECTED -> MaterialTheme.colorScheme.onSurfaceVariant
+            ConnectionBadgeState.CONNECTING -> MaterialTheme.colorScheme.onTertiaryContainer
+            ConnectionBadgeState.CONNECTED -> MaterialTheme.colorScheme.onPrimary
+        },
+        animationSpec = motion.defaultEffectsSpec(),
+        label = "connection-badge-content",
+    )
+    val label = when (state) {
+        ConnectionBadgeState.DISCONNECTED -> stringResource(R.string.status_disconnected)
+        ConnectionBadgeState.CONNECTING -> stringResource(R.string.status_connecting)
+        ConnectionBadgeState.CONNECTED -> stringResource(R.string.status_connected)
+    }
+    Surface(
+        shape = CircleShape,
+        color = container,
+        contentColor = content,
+        border = if (state == ConnectionBadgeState.DISCONNECTED) {
+            BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+        } else {
+            null
+        },
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
+    ) {
+        Row(
+            modifier = Modifier
+                .heightIn(min = 36.dp)
+                .padding(horizontal = Spacing.sm, vertical = Spacing.xs),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(Spacing.xxs),
+        ) {
+            when (state) {
+                ConnectionBadgeState.CONNECTED -> Icon(
+                    painter = painterResource(R.drawable.ic_check),
+                    contentDescription = null,
+                    tint = content,
+                    modifier = Modifier.size(16.dp),
+                )
+                ConnectionBadgeState.CONNECTING -> LoadingIndicator(
+                    modifier = Modifier.size(16.dp),
+                    color = content,
+                )
+                ConnectionBadgeState.DISCONNECTED -> Canvas(Modifier.size(8.dp)) {
+                    drawCircle(color = content.copy(alpha = 0.72f), radius = size.minDimension / 2f)
+                }
+            }
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelLarge.copy(
+                    fontWeight = when (state) {
+                        ConnectionBadgeState.DISCONNECTED -> FontWeight.Medium
+                        ConnectionBadgeState.CONNECTING -> FontWeight.SemiBold
+                        ConnectionBadgeState.CONNECTED -> FontWeight.Bold
+                    },
+                ),
+                color = content,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+private enum class ConnectionBadgeState { DISCONNECTED, CONNECTING, CONNECTED }
+
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-private fun MorphingPowerButton(
+private fun ExpressiveModeSwitcher(
+    options: List<SegmentOption<String>>,
+    selected: String,
+    onSelected: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val motion = MaterialTheme.motionScheme
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = CircleShape,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(Spacing.xxs)
+                .selectableGroup(),
+            horizontalArrangement = Arrangement.spacedBy(Spacing.xxs),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            for (option in options) {
+                val isSelected = option.value == selected
+                val corner by animateDpAsState(
+                    targetValue = if (isSelected) 26.dp else 14.dp,
+                    animationSpec = motion.defaultSpatialSpec(),
+                    label = "mode-corner-${option.value}",
+                )
+                val background by animateColorAsState(
+                    targetValue = if (isSelected) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.surfaceContainerHigh
+                    },
+                    animationSpec = motion.defaultEffectsSpec(),
+                    label = "mode-bg-${option.value}",
+                )
+                val foreground by animateColorAsState(
+                    targetValue = if (isSelected) {
+                        MaterialTheme.colorScheme.onPrimary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    animationSpec = motion.defaultEffectsSpec(),
+                    label = "mode-fg-${option.value}",
+                )
+                val shape = RoundedCornerShape(corner)
+                Surface(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(shape)
+                        .selectable(
+                            selected = isSelected,
+                            role = Role.RadioButton,
+                            onClick = { onSelected(option.value) },
+                        ),
+                    shape = shape,
+                    color = background,
+                    contentColor = foreground,
+                    tonalElevation = 0.dp,
+                    shadowElevation = 0.dp,
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 52.dp)
+                            .padding(horizontal = Spacing.sm, vertical = Spacing.xs),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (option.iconRes != null) {
+                            Icon(
+                                painter = painterResource(option.iconRes),
+                                contentDescription = null,
+                                tint = foreground,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(Spacing.xxs))
+                        }
+                        Text(
+                            text = option.label,
+                            style = MaterialTheme.typography.labelLarge.copy(
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                            ),
+                            color = foreground,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun VpnPlayStopFab(
     running: Boolean,
     connected: Boolean,
     onClick: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val motion = MaterialTheme.motionScheme
     val connecting = running && !connected
-    // Minimum sizes morph with the state; content is allowed to grow at larger
-    // font scales instead of being clipped by a fixed width/height.
-    val targetMinWidth = if (connecting) 144.dp else 200.dp
-    val targetMinHeight = if (connecting) 112.dp else 88.dp
-    val targetCorner = when {
-        connecting -> 36.dp
-        running -> 36.dp
-        else -> 44.dp
-    }
-    val minWidth by animateDpAsState(targetMinWidth, motion.defaultSpatialSpec(), label = "power-min-width")
-    val minHeight by animateDpAsState(targetMinHeight, motion.defaultSpatialSpec(), label = "power-min-height")
-    val corner by animateDpAsState(targetCorner, motion.defaultSpatialSpec(), label = "power-shape")
+    val corner by animateDpAsState(
+        targetValue = when {
+            connecting -> 24.dp
+            running -> 16.dp
+            else -> 36.dp
+        },
+        animationSpec = motion.defaultSpatialSpec(),
+        label = "vpn-fab-corner",
+    )
     val container by animateColorAsState(
         targetValue = when {
-            connecting -> MaterialTheme.colorScheme.tertiaryContainer
-            running -> MaterialTheme.colorScheme.primary
-            else -> MaterialTheme.colorScheme.primaryContainer
+            connecting -> MaterialTheme.colorScheme.primaryContainer
+            running -> MaterialTheme.colorScheme.tertiaryContainer
+            else -> MaterialTheme.colorScheme.primary
         },
         animationSpec = motion.defaultEffectsSpec(),
-        label = "power-container",
+        label = "vpn-fab-container",
     )
     val content by animateColorAsState(
         targetValue = when {
-            connecting -> MaterialTheme.colorScheme.onTertiaryContainer
-            running -> MaterialTheme.colorScheme.onPrimary
-            else -> MaterialTheme.colorScheme.onPrimaryContainer
+            connecting -> MaterialTheme.colorScheme.onPrimaryContainer
+            running -> MaterialTheme.colorScheme.onTertiaryContainer
+            else -> MaterialTheme.colorScheme.onPrimary
         },
         animationSpec = motion.defaultEffectsSpec(),
-        label = "power-content",
-    )
-    val iconRotation by animateFloatAsState(
-        targetValue = if (running) 180f else 0f,
-        animationSpec = motion.defaultSpatialSpec(),
-        label = "power-icon",
+        label = "vpn-fab-content",
     )
     val shape = RoundedCornerShape(corner)
-    val label = when {
-        connecting -> stringResource(R.string.power_connecting)
-        running -> stringResource(R.string.action_disconnect)
-        else -> stringResource(R.string.action_connect_vpn)
-    }
+    val description = stringResource(
+        if (running) R.string.action_disconnect else R.string.action_connect_vpn,
+    )
     Surface(
-        modifier = Modifier
-            .widthIn(min = minWidth)
-            .heightIn(min = minHeight)
-            .animateContentSize(motion.defaultSpatialSpec(), alignment = Alignment.Center)
+        modifier = modifier
+            .size(OverviewFabSize)
             .clip(shape)
-            // Connecting is cancellable: a slow/stuck service start must never
-            // trap the user in an unclickable "Connecting…" state.
-            .clickable(role = Role.Button, onClick = onClick),
+            .semantics { contentDescription = description }
+            .clickable(role = Role.Button, onClickLabel = description, onClick = onClick),
         shape = shape,
         color = container,
         contentColor = content,
-        tonalElevation = 3.dp,
-        shadowElevation = 4.dp,
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
     ) {
-        if (connecting) {
-            Column(
-                modifier = Modifier.padding(horizontal = Spacing.lg, vertical = Spacing.md),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(Spacing.xxs),
-            ) {
-                LoadingIndicator(
-                    modifier = Modifier.size(28.dp),
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            when {
+                connecting -> LoadingIndicator(
+                    modifier = Modifier.size(30.dp),
                     color = content,
                 )
-                Text(
-                    text = label,
-                    style = MaterialTheme.typography.titleMedium,
-                    maxLines = 1,
-                )
-            }
-        } else {
-            Row(
-                modifier = Modifier.padding(horizontal = Spacing.lg, vertical = Spacing.md),
-                horizontalArrangement = Arrangement.Center,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(
-                    painter = painterResource(R.drawable.ic_power),
-                    contentDescription = null,
-                    tint = content,
-                    modifier = Modifier.size(28.dp).graphicsLayer(rotationZ = iconRotation),
-                )
-                Spacer(Modifier.width(Spacing.sm))
-                Text(
-                    text = label,
-                    style = MaterialTheme.typography.titleMedium,
-                    maxLines = 1,
-                )
+                running -> StopGlyph(tint = content)
+                else -> PlayGlyph(tint = content)
             }
         }
     }
 }
 
 @Composable
+private fun PlayGlyph(tint: Color) {
+    Canvas(modifier = Modifier.size(32.dp)) {
+        val w = size.width
+        val h = size.height
+        val triangle = Path().apply {
+            moveTo(w * 0.30f, h * 0.18f)
+            lineTo(w * 0.80f, h * 0.50f)
+            lineTo(w * 0.30f, h * 0.82f)
+            close()
+        }
+        drawPath(path = triangle, color = tint)
+        drawPath(
+            path = triangle,
+            color = tint,
+            style = Stroke(
+                width = 3.dp.toPx(),
+                cap = StrokeCap.Round,
+                join = StrokeJoin.Round,
+            ),
+        )
+    }
+}
+
+@Composable
+private fun StopGlyph(tint: Color) {
+    Canvas(modifier = Modifier.size(24.dp)) {
+        val inset = size.minDimension * 0.08f
+        drawRoundRect(
+            color = tint,
+            topLeft = Offset(inset, inset),
+            size = Size(size.width - inset * 2f, size.height - inset * 2f),
+            cornerRadius = CornerRadius(size.minDimension * 0.18f),
+        )
+    }
+}
+
+@Composable
 private fun ActiveSubscriptionCard(
     active: ProfileItem?,
+    countryText: String,
+    waveEnabled: Boolean,
     onManage: () -> Unit,
 ) {
-    AppCard(modifier = Modifier.fillMaxWidth()) {
+    AppCard(
+        modifier = Modifier.fillMaxWidth(),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
         Column(
-            modifier = Modifier.padding(Spacing.md),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(DashboardCardPadding),
             verticalArrangement = Arrangement.spacedBy(Spacing.sm),
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                SectionHeader(
-                    title = stringResource(R.string.overview_profile_title),
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+            ) {
+                Text(
+                    text = active?.name ?: stringResource(R.string.no_active_profile),
+                    style = MaterialTheme.typography.titleLarge,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-                TextButton(onClick = onManage) {
-                    Text(stringResource(R.string.overview_manage_profiles))
-                }
-            }
-            if (active == null) {
-                Text(
-                    text = stringResource(R.string.no_active_profile),
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            } else {
-                val traffic = remember(active) { trafficSummary(active) }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+                FilledTonalButton(
+                    onClick = onManage,
+                    contentPadding = PaddingValues(horizontal = Spacing.sm, vertical = Spacing.xxs),
+                    modifier = Modifier.heightIn(min = 40.dp),
                 ) {
                     Text(
-                        text = active.name,
-                        style = MaterialTheme.typography.titleLarge,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.weight(1f),
-                    )
-                    SmallStatusPill(
-                        text = stringResource(
-                            if (active.isRemote) R.string.profile_remote else R.string.profile_local,
-                        ),
+                        text = stringResource(R.string.overview_manage_profiles),
+                        style = MaterialTheme.typography.labelLarge,
+                        maxLines = 1,
                     )
                 }
+            }
+            if (active != null) {
+                val traffic = remember(active) { trafficSummary(active) }
                 val remaining = traffic.remainingBytes
-                if (traffic.totalBytes != null && remaining != null) {
-                    val percent = traffic.percentUsed ?: 0
-                    Row(verticalAlignment = Alignment.Bottom) {
+                val total = traffic.totalBytes
+                if (total != null && remaining != null) {
+                    val hero = splitMetricValue(formatBytes(remaining))
+                    Column(verticalArrangement = Arrangement.spacedBy(Spacing.xxs)) {
                         Text(
                             text = stringResource(R.string.overview_remaining_traffic),
-                            style = MaterialTheme.typography.bodyMedium,
+                            style = MaterialTheme.typography.titleSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                        Spacer(Modifier.width(Spacing.xs))
-                        Text(
-                            text = formatBytes(remaining),
-                            style = MaterialTheme.typography.headlineMedium,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(Spacing.xs)) {
+                            Text(
+                                text = hero.number,
+                                style = MaterialTheme.typography.displayMedium.copy(
+                                    fontWeight = FontWeight.ExtraBold,
+                                    fontFeatureSettings = "tnum",
+                                ),
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                modifier = Modifier.alignByBaseline(),
+                            )
+                            if (hero.unit != null) {
+                                Text(
+                                    text = hero.unit,
+                                    style = MaterialTheme.typography.headlineSmall.copy(
+                                        fontWeight = FontWeight.Bold,
+                                        fontFeatureSettings = "tnum",
+                                    ),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    modifier = Modifier.alignByBaseline(),
+                                )
+                            }
+                        }
                     }
-                    LinearProgressIndicator(
-                        progress = { percent / 100f },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(8.dp)
-                            .clip(MaterialTheme.shapes.small),
-                        color = MaterialTheme.colorScheme.primary,
-                        trackColor = MaterialTheme.colorScheme.secondaryContainer,
+                    val progress = (traffic.usedBytes.toDouble() / total.toDouble())
+                        .toFloat()
+                        .coerceIn(0f, 1f)
+                    ExpressiveTrafficProgress(
+                        progress = progress,
+                        waveEnabled = waveEnabled,
+                        modifier = Modifier.fillMaxWidth(),
                     )
                     Text(
                         text = stringResource(
                             R.string.overview_used_of_total,
                             formatBytes(traffic.usedBytes),
-                            formatBytes(traffic.totalBytes),
-                            percent,
+                            formatBytes(total),
+                            traffic.percentUsed ?: 0,
                         ),
-                        style = MaterialTheme.typography.bodySmall,
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontFeatureSettings = "tnum",
+                        ),
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 } else {
@@ -954,17 +1225,9 @@ private fun ActiveSubscriptionCard(
                         modifier = Modifier.weight(1f),
                     )
                     MetaItem(
-                        label = stringResource(R.string.overview_nodes),
-                        value = stringResource(R.string.node_count_value, active.nodeCount),
+                        label = stringResource(R.string.overview_country),
+                        value = countryText,
                         modifier = Modifier.weight(1f),
-                    )
-                }
-                val updated = formatDateTime(active.lastUpdated)
-                if (updated != null) {
-                    Text(
-                        text = stringResource(R.string.overview_last_updated, updated),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
@@ -983,14 +1246,52 @@ private fun MetaItem(label: String, value: String, modifier: Modifier = Modifier
         Spacer(Modifier.height(Spacing.xxs))
         Text(
             text = value,
-            style = MaterialTheme.typography.bodyLarge,
+            style = MaterialTheme.typography.bodyLarge.copy(
+                fontWeight = FontWeight.SemiBold,
+                fontFeatureSettings = "tnum",
+            ),
             color = MaterialTheme.colorScheme.onSurface,
         )
     }
 }
 
+/** Constant traffic wave wavelength; usage only changes the progress fraction. */
+internal val TrafficWavelength: Dp = 48.dp
+
+/** One third of a wavelength per second keeps every full wave at a constant 3 s period. */
+internal val TrafficWaveSpeed: Dp = TrafficWavelength / 3f
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-private fun RealtimeMetricsCard(
+private fun ExpressiveTrafficProgress(
+    progress: Float,
+    waveEnabled: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val fraction = progress.coerceIn(0f, 1f)
+    val scheme = MaterialTheme.colorScheme
+    // Native secondaryContainer is only ~1.17:1 against the light surfaceContainerLow card.
+    // In light schemes use the decorative outline at 55% for a clearer track; dark schemes
+    // keep the native Material default, which already has materially higher contrast.
+    val trackColor = if (scheme.surfaceContainerLow.luminance() > 0.5f) {
+        scheme.outlineVariant.copy(alpha = 0.55f)
+    } else {
+        WavyProgressIndicatorDefaults.trackColor
+    }
+    LinearWavyProgressIndicator(
+        progress = { fraction },
+        modifier = modifier.fillMaxWidth(),
+        color = scheme.primary,
+        trackColor = trackColor,
+        // Keep a real wave for small usage values instead of flattening below 10%.
+        amplitude = { current -> if (waveEnabled && current > 0f && current < 1f) 1f else 0f },
+        wavelength = TrafficWavelength,
+        waveSpeed = if (waveEnabled) TrafficWaveSpeed else 0.dp,
+    )
+}
+
+@Composable
+private fun RealtimeMetrics(
     running: Boolean,
     connected: Boolean,
     downRate: Long,
@@ -998,55 +1299,53 @@ private fun RealtimeMetricsCard(
     totalDown: Long,
     totalUp: Long,
     memoryBytes: Long,
-    connectionCount: Int,
-    goroutines: Int,
 ) {
-    AppCard(modifier = Modifier.fillMaxWidth()) {
+    val rateActive = running && connected
+    val unavailable = stringResource(R.string.unknown_value)
+    AppCard(
+        modifier = Modifier.fillMaxWidth(),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
         Column(
-            modifier = Modifier.padding(Spacing.md),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(DashboardCardPadding),
             verticalArrangement = Arrangement.spacedBy(Spacing.sm),
         ) {
             SectionHeader(
                 title = stringResource(R.string.overview_metrics_title),
-                supporting = stringResource(
-                    if (running && connected) R.string.overview_metrics_live else R.string.overview_metrics_idle,
-                ),
+                // Connected sessions keep the live-rate hint; idle has no support copy at all.
+                supporting = if (rateActive) stringResource(R.string.overview_metrics_live) else null,
             )
-            Row(horizontalArrangement = Arrangement.spacedBy(Spacing.sm)) {
-                MetricTile(
-                    label = stringResource(R.string.metric_downlink),
-                    value = if (running && connected) formatRate(downRate) else "—",
-                    modifier = Modifier.weight(1f),
-                )
-                MetricTile(
-                    label = stringResource(R.string.metric_uplink),
-                    value = if (running && connected) formatRate(upRate) else "—",
-                    modifier = Modifier.weight(1f),
-                )
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(Spacing.sm)) {
-                MetricTile(
-                    label = stringResource(R.string.metric_memory),
-                    value = if (running) formatBytes(memoryBytes) else "—",
-                    modifier = Modifier.weight(1f),
-                )
-                MetricTile(
-                    label = stringResource(R.string.metric_connections),
-                    value = if (running) connectionCount.toString() else "—",
-                    modifier = Modifier.weight(1f),
-                )
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(Spacing.sm)) {
-                MetricTile(
-                    label = stringResource(R.string.metric_total_traffic),
-                    value = if (running) formatBytes(totalUp + totalDown) else "—",
-                    modifier = Modifier.weight(1f),
-                )
-                MetricTile(
-                    label = stringResource(R.string.metric_goroutines),
-                    value = if (running) goroutines.toString() else "—",
-                    modifier = Modifier.weight(0.5f),
-                )
+            Column(verticalArrangement = Arrangement.spacedBy(BentoGap)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(BentoGap)) {
+                    MetricTile(
+                        label = stringResource(R.string.metric_downlink),
+                        value = if (rateActive) formatRate(downRate) else unavailable,
+                        shape = BentoTopStartShape,
+                        modifier = Modifier.weight(1f),
+                    )
+                    MetricTile(
+                        label = stringResource(R.string.metric_uplink),
+                        value = if (rateActive) formatRate(upRate) else unavailable,
+                        shape = BentoTopEndShape,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(BentoGap)) {
+                    MetricTile(
+                        label = stringResource(R.string.metric_memory),
+                        value = if (running) formatBytes(memoryBytes) else unavailable,
+                        shape = BentoBottomStartShape,
+                        modifier = Modifier.weight(1f),
+                    )
+                    MetricTile(
+                        label = stringResource(R.string.metric_total_traffic),
+                        value = if (running) formatBytes(totalUp + totalDown) else unavailable,
+                        shape = BentoBottomEndShape,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
             }
         }
     }
@@ -1056,29 +1355,57 @@ private fun RealtimeMetricsCard(
 private fun MetricTile(
     label: String,
     value: String,
+    shape: Shape,
     modifier: Modifier = Modifier,
 ) {
     Surface(
-        modifier = modifier.heightIn(min = 76.dp),
-        shape = MaterialTheme.shapes.large,
+        modifier = modifier,
+        shape = shape,
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         contentColor = MaterialTheme.colorScheme.onSurface,
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
     ) {
         Column(
-            modifier = Modifier.padding(horizontal = Spacing.sm, vertical = Spacing.sm),
-            verticalArrangement = Arrangement.spacedBy(Spacing.xxs),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 62.dp)
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
             Text(
                 text = value,
-                style = MaterialTheme.typography.titleLarge,
+                style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"),
                 color = MaterialTheme.colorScheme.onSurface,
                 maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+                autoSize = TextAutoSize.StepBased(
+                    minFontSize = 10.sp,
+                    maxFontSize = 16.sp,
+                    stepSize = 1.sp,
+                ),
             )
         }
+    }
+}
+
+
+
+private data class FormattedMetric(val number: String, val unit: String?)
+
+private fun splitMetricValue(raw: String): FormattedMetric {
+    val separator = raw.lastIndexOf(' ')
+    return if (separator > 0 && separator < raw.lastIndex) {
+        FormattedMetric(raw.substring(0, separator), raw.substring(separator + 1))
+    } else {
+        FormattedMetric(raw, null)
     }
 }

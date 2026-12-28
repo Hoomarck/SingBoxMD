@@ -219,6 +219,78 @@ class ProfileManager(
         return true
     }
 
+    /** Reads the stored JSON (or JSONC) configuration body for copy/export/QR sharing. */
+    fun readProfileConfig(item: ProfileItem): String = FileSupport.readText(getProfilePath(item))
+
+    /**
+     * Creates a subscription from the unified manual editor: a URL imports online
+     * with the same download/validation path as Windows; a blank URL creates a
+     * local profile containing a valid minimal sing-box configuration.
+     */
+    fun addProfile(name: String, url: String, intervalMinutes: Int): ProfileItem {
+        val normalizedName = name.trim()
+        require(normalizedName.isNotEmpty()) { "Subscription name is required" }
+        require(intervalMinutes >= 0) { "Update interval must not be negative" }
+        val normalizedUrl = url.trim()
+        return if (normalizedUrl.isEmpty()) {
+            createLocal(normalizedName)
+        } else {
+            requireSupportedSubscriptionUrl(normalizedUrl)
+            importOnline(normalizedName, normalizedUrl, intervalMinutes)
+        }
+    }
+
+    /** Creates a validated local profile without going through a SAF file picker. */
+    fun createLocal(name: String, configText: String = DEFAULT_LOCAL_CONFIG): ProfileItem {
+        val normalizedName = name.trim()
+        require(normalizedName.isNotEmpty()) { "Subscription name is required" }
+        validateProfileText(configText, "manual")
+        val id = newId()
+        val fileName = "$id.json"
+        val target = profilesDirectory.resolve(fileName)
+        Files.createDirectories(profilesDirectory)
+        FileSupport.writeAtomically(target, configText.toByteArray(FileSupport.UTF8))
+        val item = ProfileItem(
+            id = id,
+            name = normalizedName,
+            isRemote = false,
+            url = "",
+            fileName = fileName,
+            updateIntervalMinutes = 0,
+            lastUpdated = nowText(),
+        ).let { applySummary(it, parseSummaryText(configText)) }
+        mutableProfiles.add(item)
+        save()
+        return item
+    }
+
+    /**
+     * Metadata-only edit, matching Windows ProfileManagerService.UpdateMetadata:
+     * Name, IsRemote/Url and UpdateIntervalMinutes are persisted in profiles.json.
+     * A remote URL is required; a local profile stays local when URL is blank and
+     * becomes online when a supported URL is supplied. Local auto-update is always 0.
+     */
+    fun updateProfileMetadata(item: ProfileItem, name: String, url: String, intervalMinutes: Int): ProfileItem {
+        val index = mutableProfiles.indexOfFirst { it.id == item.id }
+        require(index >= 0) { "Profile not found: ${item.id}" }
+        val stored = mutableProfiles[index]
+        val normalizedName = name.trim()
+        require(normalizedName.isNotEmpty()) { "Subscription name is required" }
+        require(intervalMinutes >= 0) { "Update interval must not be negative" }
+        val normalizedUrl = url.trim()
+        val remote = stored.isRemote || normalizedUrl.isNotEmpty()
+        if (remote) requireSupportedSubscriptionUrl(normalizedUrl)
+        val updated = stored.copy(
+            name = normalizedName,
+            isRemote = remote,
+            url = if (remote) normalizedUrl else "",
+            updateIntervalMinutes = if (remote) intervalMinutes else 0,
+        )
+        mutableProfiles[index] = updated
+        save()
+        return updated
+    }
+
     private fun migrateDefaultConfig() {
         val source = coreDirectory.resolve("config.json")
         val id = newId()
@@ -287,6 +359,19 @@ class ProfileManager(
 
     companion object {
         const val WINDOWS_USER_AGENT: String = "sing-box/1.13.7"
+        const val DEFAULT_LOCAL_CONFIG: String = "{\"outbounds\":[{\"type\":\"direct\",\"tag\":\"direct\"}]}"
+
+        /** Same scheme rule as Windows import / Android controller URL validation. */
+        @JvmStatic
+        fun isSupportedSubscriptionUrl(url: String): Boolean {
+            val trimmed = url.trim()
+            return trimmed.startsWith("http://", ignoreCase = true) ||
+                trimmed.startsWith("https://", ignoreCase = true)
+        }
+
+        private fun requireSupportedSubscriptionUrl(url: String) {
+            require(isSupportedSubscriptionUrl(url)) { "Subscription URL must start with http:// or https://" }
+        }
 
         private val NON_NODE_TYPES = setOf("direct", "block", "dns", "selector", "urltest")
         // Explicit Unicode classes work unchanged in both the JVM Pattern engine

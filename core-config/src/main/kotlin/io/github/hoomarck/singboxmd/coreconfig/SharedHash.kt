@@ -39,11 +39,16 @@ object SharedHash {
         "profiles.json",
     )
 
-    /** Android-local WebDAV secrets must never influence the cross-device hash. */
-    private val ANDROID_LOCAL_WEBDAV_KEYS: Set<String> = setOf(
+    /**
+     * Android-local WebDAV secrets and appearance palette fields never influence
+     * the cross-device sharedHash. The 14-key shared whitelist is unchanged.
+     */
+    private val ANDROID_LOCAL_ONLY_KEYS: Set<String> = setOf(
         "webDavUrl",
         "webDavUsername",
         "webDavPassword",
+        "themeSeed",
+        "customThemeColor",
     )
 
     private val NEWLINE = byteArrayOf(0x0A)
@@ -192,8 +197,8 @@ object SharedHash {
     private fun stripAndroidWebDavCredentials(raw: ByteArray): ByteArray? {
         val root = runCatching { parseJsonObject(raw.toString(UTF8), "android_settings.json") }.getOrNull()
             ?: return null
-        if (ANDROID_LOCAL_WEBDAV_KEYS.none { it in root }) return null
-        val filtered = JsonObject(root.filterKeys { it !in ANDROID_LOCAL_WEBDAV_KEYS })
+        if (ANDROID_LOCAL_ONLY_KEYS.none { it in root }) return null
+        val filtered = JsonObject(root.filterKeys { it !in ANDROID_LOCAL_ONLY_KEYS })
         return filtered.toString().toByteArray(UTF8)
     }
 }

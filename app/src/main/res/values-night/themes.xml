@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Dark launch/configuration window before Compose applies the active surface. -->
+    <style name="Theme.SingboxMD" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <item name="android:windowBackground">#141218</item>
+        <item name="android:windowActionModeOverlay">true</item>
+        <item name="android:windowNoTitle">true</item>
+    </style>
+</resources>

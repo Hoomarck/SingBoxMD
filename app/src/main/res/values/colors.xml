@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Launcher adaptive-icon background only; runtime UI uses theme roles. -->
-    <color name="ic_launcher_background">#6750A4</color>
+    <!-- Brand seed sampled from Assets/Whale-theme color.svg (#3964fe). -->
+    <color name="ic_whale_brand">#FF3964FE</color>
+    <!-- Adaptive-icon background layer must be fully opaque. Pure white #FFFFFFFF gives the brand blue 4.74:1 WCAG contrast. -->
+    <color name="ic_launcher_background">#FFFFFFFF</color>
 </resources>

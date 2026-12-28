@@ -120,10 +120,7 @@ fun BackupScreen(
             )
         }
         item(key = "webdav") {
-            SectionHeader(
-                title = stringResource(R.string.backup_webdav_section),
-                supporting = stringResource(R.string.backup_webdav_supporting),
-            )
+            SectionHeader(title = stringResource(R.string.backup_webdav_section))
             Spacer(Modifier.height(Spacing.xs))
             AppCard(modifier = Modifier.fillMaxWidth()) {
                 Column(
@@ -237,10 +234,7 @@ fun BackupScreen(
             }
         }
         item(key = "cloud_actions") {
-            SectionHeader(
-                title = stringResource(R.string.backup_cloud_actions_title),
-                supporting = stringResource(R.string.backup_cloud_actions_supporting),
-            )
+            SectionHeader(title = stringResource(R.string.backup_cloud_actions_title))
             Spacer(Modifier.height(Spacing.xs))
             Column(verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
                 Button(
@@ -275,18 +269,10 @@ fun BackupScreen(
                     Spacer(Modifier.width(Spacing.xs))
                     Text(stringResource(R.string.action_restore_from_cloud))
                 }
-                Text(
-                    text = stringResource(R.string.backup_restore_warning),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
             }
         }
         item(key = "local_actions") {
-            SectionHeader(
-                title = stringResource(R.string.backup_local_title),
-                supporting = stringResource(R.string.backup_local_supporting),
-            )
+            SectionHeader(title = stringResource(R.string.backup_local_title))
             Spacer(Modifier.height(Spacing.xs))
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -324,13 +310,6 @@ fun BackupScreen(
                     Text(stringResource(R.string.action_import_local_zip), maxLines = 1)
                 }
             }
-        }
-        item(key = "boundary") {
-            Text(
-                text = stringResource(R.string.backup_boundary_note),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
         }
     }
 

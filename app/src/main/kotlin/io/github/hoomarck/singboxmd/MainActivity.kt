@@ -4,12 +4,18 @@ import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.compose.setContent
 import androidx.appcompat.app.AppCompatActivity
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalResources
 import androidx.core.content.ContextCompat
 import io.github.hoomarck.singboxmd.coresync.AppSettingsAstStore
 import io.github.hoomarck.singboxmd.ui.AppController
@@ -28,6 +34,7 @@ import kotlinx.serialization.json.contentOrNull
  */
 class MainActivity : AppCompatActivity() {
     private lateinit var controller: AppController
+    private val localeVersion = mutableIntStateOf(0)
     private var started = false
     private var autoConnectPending = false
 
@@ -46,6 +53,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        android.util.Log.d(TAG, "MainActivity onCreate")
         applyStoredLocale()
         enableEdgeToEdge()
         controller = AppController(application)
@@ -53,8 +61,21 @@ class MainActivity : AppCompatActivity() {
         // cannot replay an old auto-connect request.
         consumeAutoConnectExtra(intent, allowTrigger = savedInstanceState == null)
         setContent {
-            SingboxMdApp(controller)
+            val version = localeVersion.intValue
+            val configuration = remember(version) { Configuration(resources.configuration) }
+            CompositionLocalProvider(
+                LocalConfiguration provides configuration,
+                LocalResources provides resources,
+            ) {
+                SingboxMdApp(controller)
+            }
         }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        android.util.Log.d(TAG, "MainActivity onConfigurationChanged locales=" + newConfig.locales.toLanguageTags())
+        localeVersion.intValue += 1
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -78,6 +99,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        android.util.Log.d(TAG, "MainActivity onDestroy")
         if (::controller.isInitialized) controller.close()
         super.onDestroy()
     }
@@ -118,6 +140,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     companion object {
+        private const val TAG: String = "SingboxMDMain"
         const val EXTRA_AUTO_CONNECT_VPN: String =
             "io.github.hoomarck.singboxmd.extra.AUTO_CONNECT_VPN"
     }

@@ -1,11 +1,13 @@
 package io.github.hoomarck.singboxmd.ui
 
 import android.app.Application
+import android.content.ComponentName
 import android.content.ContentResolver
 import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.service.quicksettings.TileService
 import io.github.hoomarck.singboxmd.R
 import io.github.hoomarck.singboxmd.coreconfig.ProfileItem
 import io.github.hoomarck.singboxmd.coreconfig.SyncState
@@ -22,6 +24,7 @@ import io.github.hoomarck.singboxmd.coresync.RuleSetFileInfo
 import io.github.hoomarck.singboxmd.coresync.RuleSetManager
 import io.github.hoomarck.singboxmd.coresync.RuleSetOutcome
 import io.github.hoomarck.singboxmd.coresync.RuleSetStatus
+import io.github.hoomarck.singboxmd.coresync.ThemeSeedPreset
 import io.github.hoomarck.singboxmd.coresync.TunStackMode
 import io.github.hoomarck.singboxmd.coresync.WebDavEndpoint
 import io.github.hoomarck.singboxmd.ipc.CoreConnectionState
@@ -29,12 +32,16 @@ import io.github.hoomarck.singboxmd.ipc.CoreProcessMarker
 import io.github.hoomarck.singboxmd.ipc.LibboxClient
 import io.github.hoomarck.singboxmd.ipc.normalizeClashMode
 import io.github.hoomarck.singboxmd.ipc.persistedClashMode
+import io.github.hoomarck.singboxmd.net.AppUpdateCheckResult
+import io.github.hoomarck.singboxmd.net.AppUpdateChecker
+import io.github.hoomarck.singboxmd.net.AppUpdateInfo
 import io.github.hoomarck.singboxmd.net.ChannelIpResult
 import io.github.hoomarck.singboxmd.net.ConnectivityCheckService
 import io.github.hoomarck.singboxmd.net.ConnectivityChecker
 import io.github.hoomarck.singboxmd.net.ConnectivityParser
 import io.github.hoomarck.singboxmd.net.ConnectivityResult
 import io.github.hoomarck.singboxmd.net.ProxyProbeStatus
+import io.github.hoomarck.singboxmd.tile.SingboxMdTileService
 import io.github.hoomarck.singboxmd.ui.components.AppIconCache
 import io.github.hoomarck.singboxmd.ui.theme.ThemePolicy
 import kotlinx.coroutines.CancellationException
@@ -65,6 +72,9 @@ import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+
+private const val FALLBACK_APP_VERSION = "1.0.0"
 
 /**
  * Activity-scoped coordinator between Compose and the persistent Phase 2-4
@@ -81,12 +91,15 @@ class AppController internal constructor(
     private val runBackgroundInit: Boolean = true,
     private val connectivityChecker: ConnectivityChecker = ConnectivityCheckService(coreDirectory),
     private val connectivityAutoDelayMs: Long = CONNECTIVITY_AUTO_DELAY_MS,
+    private val updateChecker: AppUpdateChecker = AppUpdateChecker(),
+    val appVersion: String = FALLBACK_APP_VERSION,
 ) : AutoCloseable {
     /** Android-facing constructor used by MainActivity. */
     constructor(application: Application) : this(
         appContext = application.applicationContext,
         coreDirectory = application.applicationContext.filesDir.toPath(),
         client = LibboxClient(application.applicationContext),
+        appVersion = installedAppVersion(application),
     )
 
     private val context: Context
@@ -160,8 +173,24 @@ class AppController internal constructor(
     private val _appsLoading = MutableStateFlow(false)
     val appsLoading = _appsLoading.asStateFlow()
 
+    private val _appsLoadFailed = MutableStateFlow(false)
+    val appsLoadFailed = _appsLoadFailed.asStateFlow()
+
     private val _nativeVersion = MutableStateFlow("")
     val nativeVersion = _nativeVersion.asStateFlow()
+
+    private val _availableUpdate = MutableStateFlow<AppUpdateInfo?>(null)
+    val availableUpdate = _availableUpdate.asStateFlow()
+
+    private val _updateDialog = MutableStateFlow<AppUpdateInfo?>(null)
+    val updateDialog = _updateDialog.asStateFlow()
+
+    private val _updateChecking = MutableStateFlow(false)
+    val updateChecking = _updateChecking.asStateFlow()
+
+    private val autoUpdateCheckStarted = AtomicBoolean(false)
+    @Volatile
+    private var ignoredUpdateVersion: String? = null
 
     private val _notices = MutableSharedFlow<UiNotice>(extraBufferCapacity = 32)
     val notices = _notices.asSharedFlow()
@@ -226,6 +255,7 @@ class AppController internal constructor(
             refreshProfiles()
             refreshSyncState()
             loadInstalledApps()
+            maybeAutoCheckAppUpdate()
         }
     }
 
@@ -311,6 +341,7 @@ class AppController internal constructor(
         }
         scope.launch {
             reloadSettingsFromDisk()
+            maybeAutoCheckAppUpdate()
             synchronized(lifecycleLock) {
                 if (!foreground) return@synchronized
                 val marked = runCatching { marker.isRunning() }.getOrDefault(false)
@@ -650,6 +681,73 @@ class AppController internal constructor(
         persistAndroid(requiresReload = false)
     }
 
+    /** Persists the Android-local update preference without touching shared settings or the core. */
+    fun setAutoCheckAppUpdate(enabled: Boolean) {
+        _android.value = _android.value.copy(autoCheckAppUpdate = enabled)
+        persistAndroid(requiresReload = false)
+    }
+
+    // ------------------------------------------------------------------
+    // App updates (one-shot, main process only)
+    // ------------------------------------------------------------------
+
+    /** Manual check; shows a notice on up-to-date/failure and a dialog when an update exists. */
+    fun checkForAppUpdate() {
+        launchAppUpdateCheck(manual = true)
+    }
+
+    /** Runs at most once per controller session, and only while the preference is enabled. */
+    private fun maybeAutoCheckAppUpdate() {
+        if (!_android.value.autoCheckAppUpdate) return
+        if (!autoUpdateCheckStarted.compareAndSet(false, true)) return
+        launchAppUpdateCheck(manual = false)
+    }
+
+    private fun launchAppUpdateCheck(manual: Boolean) {
+        if (!_updateChecking.compareAndSet(false, true)) return
+        scope.launch {
+            try {
+                when (val result = updateChecker.checkForUpdate(appVersion)) {
+                    is AppUpdateCheckResult.UpdateAvailable -> {
+                        _availableUpdate.value = result.info
+                        if (manual || ignoredUpdateVersion != result.info.latestVersion) {
+                            _updateDialog.value = result.info
+                        }
+                    }
+
+                    AppUpdateCheckResult.UpToDate -> {
+                        _availableUpdate.value = null
+                        if (manual) emit(UiNotice(R.string.notice_update_up_to_date))
+                    }
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                if (manual) emit(UiNotice(R.string.notice_update_check_failed))
+            } finally {
+                _updateChecking.value = false
+            }
+        }
+    }
+
+    /** Closes the global update prompt for this session while keeping the About update card. */
+    fun dismissUpdateDialog() {
+        _updateDialog.value?.let { ignoredUpdateVersion = it.latestVersion }
+        _updateDialog.value = null
+    }
+
+    /** Persists an Android-local preset theme seed; never touches shared settings or the core. */
+    fun setThemeSeed(seed: String) {
+        _android.value = _android.value.copy(themeSeed = ThemeSeedPreset.normalize(seed))
+        persistAndroid(requiresReload = false)
+    }
+
+    /** Persists a valid custom #RRGGBB seed; invalid input falls back to the default hex. */
+    fun setCustomThemeColor(hex: String) {
+        _android.value = _android.value.copy(customThemeColor = ThemeSeedPreset.normalizeCustomHex(hex))
+        persistAndroid(requiresReload = false)
+    }
+
     /**
      * Persists the latest in-memory settings. Using the newest snapshot inside
      * the mutex (instead of a captured transform) keeps rapid edits ordered:
@@ -703,21 +801,48 @@ class AppController internal constructor(
         persistAndroid(requiresReload = true)
     }
 
-    fun setPerAppMode(mode: String) {
-        if (mode !in setOf(PerAppProxyMode.OFF, PerAppProxyMode.ALLOW, PerAppProxyMode.DISALLOW)) return
-        _android.value = _android.value.copy(perAppProxyMode = mode)
-        persistAndroid(requiresReload = true)
-    }
-
-    fun setPerAppSelected(packageName: String, selected: Boolean) {
-        if (packageName.isBlank()) return
-        val updated = if (selected) {
-            _android.value.perAppProxyPackages + packageName
-        } else {
-            _android.value.perAppProxyPackages - packageName
+    /**
+     * Commits the staged per-app proxy draft atomically: trims/deduplicates the
+     * package list (never allowing our own package), persists Android-only
+     * settings to android_settings.json, and when the core is running requests a
+     * config rebuild/reload so the new include/exclude rules apply immediately.
+     * Shared app_settings.json keys are never touched. [onResult] reports
+     * (saved, coreWasRunning) from the controller IO scope after completion.
+     */
+    fun commitPerAppProxy(
+        mode: String,
+        packages: Collection<String>,
+        onResult: (Boolean, Boolean) -> Unit = { _, _ -> },
+    ) {
+        val normalizedMode = when (mode) {
+            PerAppProxyMode.ALLOW, PerAppProxyMode.DISALLOW -> mode
+            else -> PerAppProxyMode.OFF
         }
-        _android.value = _android.value.copy(perAppProxyPackages = updated)
-        persistAndroid(requiresReload = true)
+        val normalizedPackages = PerAppPermissionPolicy.normalizePackages(packages, appContext?.packageName)
+        val updated = _android.value.copy(
+            perAppProxyMode = normalizedMode,
+            perAppProxyPackages = normalizedPackages,
+        )
+        _android.value = updated
+        scope.launch {
+            settingsMutex.withLock {
+                try {
+                    androidStore.save(updated)
+                    val wasRunning = _running.value
+                    if (wasRunning) {
+                        client.reloadCore()
+                        _reloadNeeded.value = false
+                        emit(UiNotice(R.string.notice_per_app_saved_restarting))
+                    } else {
+                        emit(UiNotice(R.string.notice_per_app_saved))
+                    }
+                    onResult(true, wasRunning)
+                } catch (error: Exception) {
+                    emit(UiNotice(R.string.notice_settings_save_failed, detail = error.message))
+                    onResult(false, false)
+                }
+            }
+        }
     }
 
     fun saveWebDav(url: String, username: String, password: String) {
@@ -918,6 +1043,80 @@ class AppController internal constructor(
                 } finally {
                     _profileBusy.value = false
                 }
+            }
+        }
+    }
+
+    /** Ask the quick-settings tile to re-read profiles after the active metadata changes. */
+    private fun requestTileListeningRefresh() {
+        val app = appContext ?: return
+        runCatching {
+            TileService.requestListeningState(
+                app,
+                ComponentName(app, SingboxMdTileService::class.java),
+            )
+        }
+    }
+
+    /**
+     * Unified save for the subscription editor. New entries use addProfile (URL
+     * downloads/validates; blank URL creates a local config); edits update only
+     * the Windows-compatible metadata fields. No shared settings or other profile
+     * fields are rewritten.
+     */
+    suspend fun saveProfile(
+        editingId: String?,
+        name: String,
+        url: String,
+        intervalMinutes: Int,
+    ): Result<ProfileItem> = withContext(Dispatchers.IO) {
+        profileMutex.withLock {
+            _profileBusy.value = true
+            try {
+                val manager = reloadProfilesLocked()
+                val saved = if (editingId == null) {
+                    manager.addProfile(name, url, intervalMinutes)
+                } else {
+                    val existing = manager.findById(editingId)
+                        ?: throw NoSuchElementException("Profile not found: $editingId")
+                    manager.updateProfileMetadata(existing, name, url, intervalMinutes)
+                }
+                _profiles.value = manager.profiles
+                _activeProfileId.value = manager.activeProfileId
+                if (editingId != null && manager.activeProfileId == editingId) {
+                    requestTileListeningRefresh()
+                }
+                emit(UiNotice(R.string.notice_profile_saved, listOf(saved.name)))
+                Result.success(saved)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                emit(UiNotice(R.string.notice_profile_save_failed, detail = error.message))
+                Result.failure(error)
+            } finally {
+                _profileBusy.value = false
+            }
+        }
+    }
+
+    /** Reads the profile file body for local clipboard/QR sharing and config export. */
+    suspend fun readProfileConfig(id: String): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val manager = ProfileManager(coreDirectory)
+            manager.load()
+            val item = manager.findById(id) ?: throw NoSuchElementException("Profile not found: $id")
+            manager.readProfileConfig(item)
+        }
+    }
+
+    /** Writes the stored configuration JSON to a SAF CreateDocument URI. */
+    suspend fun exportProfileConfig(id: String, uri: Uri): Result<Unit> {
+        val text = readProfileConfig(id).getOrElse { return Result.failure(it) }
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                val output = context.contentResolver.openOutputStream(uri, "w")
+                    ?: throw IllegalStateException("Cannot open output document")
+                output.bufferedWriter(StandardCharsets.UTF_8).use { it.write(text) }
             }
         }
     }
@@ -1361,8 +1560,10 @@ class AppController internal constructor(
     fun loadInstalledApps(force: Boolean = false) {
         if (appContext == null) return
         if (_appsLoading.value || (!force && _installedApps.value.isNotEmpty())) return
+        // Reserve the loading slot synchronously so a permission-result callback and
+        // the ON_RESUME observer cannot queue duplicate PackageManager scans.
+        _appsLoading.value = true
         scope.launch {
-            _appsLoading.value = true
             try {
                 val pm = context.packageManager
                 val infos = pm.getInstalledApplications(0)
@@ -1382,8 +1583,15 @@ class AppController internal constructor(
                     .sortedWith(compareBy<InstalledApp> { it.isSystem }.thenBy { it.label.lowercase(Locale.getDefault()) })
                     .toList()
                 _installedApps.value = result
+                _appsLoadFailed.value = false
                 AppIconCache.preload(context, result.map { it.packageName })
+            } catch (_: SecurityException) {
+                // Missing OEM installed-app permission is an expected, recoverable
+                // state: the picker renders its inline grant empty state instead.
+                _installedApps.value = emptyList()
+                _appsLoadFailed.value = true
             } catch (error: Exception) {
+                _appsLoadFailed.value = true
                 emit(UiNotice(R.string.notice_apps_load_failed, detail = error.message))
             } finally {
                 _appsLoading.value = false
@@ -1465,3 +1673,8 @@ class AppController internal constructor(
         private const val MAX_BACKUP_BYTES = 64 * 1024 * 1024
     }
 }
+
+private fun installedAppVersion(application: Application): String = runCatching {
+    val context = application.applicationContext
+    context.packageManager.getPackageInfo(context.packageName, 0).versionName
+}.getOrNull()?.takeIf { it.isNotBlank() } ?: FALLBACK_APP_VERSION
