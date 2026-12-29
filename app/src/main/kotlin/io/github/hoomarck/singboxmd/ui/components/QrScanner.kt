@@ -189,20 +189,51 @@ fun QrScannerDialog(
     }
 }
 
+private fun newQrReader(): MultiFormatReader = MultiFormatReader().apply {
+    setHints(
+        mapOf(
+            DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
+            DecodeHintType.TRY_HARDER to true,
+            DecodeHintType.CHARACTER_SET to "UTF-8",
+        ),
+    )
+}
+
+/**
+ * Decodes a QR code from a luminance (Y) plane of raw sensor bytes.
+ *
+ * ZXing's PlanarYUVLuminanceSource does not implement rotateCounterClockwise();
+ * calling it throws UnsupportedOperationException. QR finder patterns make the
+ * detector orientation-independent, so frames at 0/90/180/270 degrees decode
+ * as-is. [yuv] must hold at least rowStride * height bytes; rowStride may be
+ * larger than width when rows are padded. Returns null when no code is found.
+ */
+internal fun decodeQrFromYuv(
+    yuv: ByteArray,
+    rowStride: Int,
+    width: Int,
+    height: Int,
+    reader: MultiFormatReader = newQrReader(),
+): String? {
+    if (width <= 0 || height <= 0 || rowStride < width) return null
+    val required = rowStride.toLong() * height
+    if (yuv.size.toLong() < required) return null
+    return try {
+        val source = PlanarYUVLuminanceSource(yuv, rowStride, height, 0, 0, width, height, false)
+        reader.decodeWithState(BinaryBitmap(HybridBinarizer(source))).text
+    } catch (_: Throwable) {
+        null
+    } finally {
+        reader.reset()
+    }
+}
+
 private class QrCodeAnalyzer(
     private val onDecoded: (String) -> Unit,
 ) : ImageAnalysis.Analyzer {
     private val delivered = AtomicBoolean(false)
     private var lastAttemptAt = 0L
-    private val reader = MultiFormatReader().apply {
-        setHints(
-            mapOf(
-                DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
-                DecodeHintType.TRY_HARDER to true,
-                DecodeHintType.CHARACTER_SET to "UTF-8",
-            ),
-        )
-    }
+    private val reader = newQrReader()
 
     override fun analyze(image: ImageProxy) {
         try {
@@ -230,29 +261,15 @@ private class QrCodeAnalyzer(
         val height = image.height
         if (width <= 0 || height <= 0) return null
         val rowStride = plane.rowStride.coerceAtLeast(width)
-        val padded = ByteArray(rowStride * height)
+        val required = rowStride.toLong() * height
+        if (required <= 0L || required > Int.MAX_VALUE) return null
+        val padded = ByteArray(required.toInt())
         val buffer = plane.buffer.duplicate()
         buffer.rewind()
         val length = min(buffer.remaining(), padded.size)
         if (length <= 0) return null
         buffer.get(padded, 0, length)
-        val source = PlanarYUVLuminanceSource(
-            padded,
-            rowStride,
-            height,
-            0,
-            0,
-            width,
-            height,
-            false,
-        )
-        var binary = BinaryBitmap(HybridBinarizer(source))
-        val rotation = ((image.imageInfo.rotationDegrees % 360) + 360) % 360
-        if (rotation > 0) {
-            val steps = (rotation / 90).coerceIn(0, 3)
-            repeat(steps) { binary = binary.rotateCounterClockwise() }
-        }
-        return reader.decodeWithState(binary).text
+        return decodeQrFromYuv(padded, rowStride, width, height, reader)
     }
 
     private companion object {

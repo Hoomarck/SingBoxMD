@@ -42,10 +42,10 @@ import io.github.hoomarck.singboxmd.net.ConnectivityParser
 import io.github.hoomarck.singboxmd.net.ConnectivityResult
 import io.github.hoomarck.singboxmd.net.ProxyProbeStatus
 import io.github.hoomarck.singboxmd.tile.SingboxMdTileService
-import io.github.hoomarck.singboxmd.ui.components.AppIconCache
 import io.github.hoomarck.singboxmd.ui.theme.ThemePolicy
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -56,6 +56,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -64,6 +65,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import okhttp3.OkHttpClient
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.nio.charset.StandardCharsets
@@ -72,9 +74,15 @@ import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.coroutineContext
 
 private const val FALLBACK_APP_VERSION = "1.0.0"
+private const val TEST_GROUP_TIMEOUT_MS = 4_000L
+private const val DUE_PROFILE_UPDATE_INTERVAL_MS = 5 * 60 * 1000L
 
 /**
  * Activity-scoped coordinator between Compose and the persistent Phase 2-4
@@ -93,6 +101,9 @@ class AppController internal constructor(
     private val connectivityAutoDelayMs: Long = CONNECTIVITY_AUTO_DELAY_MS,
     private val updateChecker: AppUpdateChecker = AppUpdateChecker(),
     val appVersion: String = FALLBACK_APP_VERSION,
+    private val testGroupTimeoutMs: Long = TEST_GROUP_TIMEOUT_MS,
+    private val injectedHttpClient: OkHttpClient? = null,
+    private val installedAppsProvider: (() -> List<InstalledApp>)? = null,
 ) : AutoCloseable {
     /** Android-facing constructor used by MainActivity. */
     constructor(application: Application) : this(
@@ -101,6 +112,45 @@ class AppController internal constructor(
         client = LibboxClient(application.applicationContext),
         appVersion = installedAppVersion(application),
     )
+
+    // One shared OkHttpClient backs every sync/WebDAV manager this controller
+    // creates, so repeated profile/rule/backup actions reuse one dispatcher and
+    // connection pool instead of leaking a new client per call. Internally built
+    // clients are released in close(); an injected client stays caller-owned.
+    private val sharedHttpClientDelegate = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        injectedHttpClient ?: OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .writeTimeout(30, TimeUnit.SECONDS)
+            .callTimeout(60, TimeUnit.SECONDS)
+            .build()
+    }
+    private val sharedHttpClient: OkHttpClient get() = sharedHttpClientDelegate.value
+    private val ownsHttpClient: Boolean get() = injectedHttpClient == null
+
+    /** Test/diagnostic hook: whether this controller had to build its own HTTP client. */
+    internal val isSharedHttpClientInitialized: Boolean
+        get() = sharedHttpClientDelegate.isInitialized()
+
+    /** Test hook: the materialized shared client, or null when it was never needed. */
+    internal fun sharedHttpClientForTest(): OkHttpClient? =
+        if (sharedHttpClientDelegate.isInitialized()) sharedHttpClientDelegate.value else null
+
+    private fun newProfileManager(): ProfileManager =
+        ProfileManager(coreDirectory, client = sharedHttpClient)
+
+    /** First profile added to an empty store becomes active instead of leaving no selection. */
+    private fun ensureProfileActive(manager: ProfileManager, item: ProfileItem) {
+        if (manager.activeProfileId.isEmpty() && manager.profiles.isNotEmpty()) {
+            manager.setActive(item)
+        }
+    }
+
+    private fun newRuleSetManager(defaultBaseUrl: String = RuleSetManager.DEFAULT_BASE_URL): RuleSetManager =
+        RuleSetManager(coreDirectory, client = sharedHttpClient, defaultBaseUrl = defaultBaseUrl)
+
+    private fun newBackupManager(): BackupRestoreManager =
+        BackupRestoreManager(coreDirectory, client = sharedHttpClient)
 
     private val context: Context
         get() = checkNotNull(appContext) { "Android context is unavailable for this controller instance" }
@@ -166,6 +216,7 @@ class AppController internal constructor(
 
     private val _testingGroups = MutableStateFlow<Set<String>>(emptySet())
     val testingGroups = _testingGroups.asStateFlow()
+    private val groupTestJobs = ConcurrentHashMap<String, Job>()
 
     private val _installedApps = MutableStateFlow<List<InstalledApp>>(emptyList())
     val installedApps = _installedApps.asStateFlow()
@@ -189,6 +240,7 @@ class AppController internal constructor(
     val updateChecking = _updateChecking.asStateFlow()
 
     private val autoUpdateCheckStarted = AtomicBoolean(false)
+    private val lastDueProfileUpdateAtMs = AtomicLong(0L)
     @Volatile
     private var ignoredUpdateVersion: String? = null
 
@@ -254,7 +306,7 @@ class AppController internal constructor(
             }
             refreshProfiles()
             refreshSyncState()
-            loadInstalledApps()
+            maybeAutoUpdateDueProfiles()
             maybeAutoCheckAppUpdate()
         }
     }
@@ -364,6 +416,7 @@ class AppController internal constructor(
         refreshProfiles()
         refreshRuleSets()
         refreshSyncState()
+        maybeAutoUpdateDueProfiles()
     }
 
     /** Call from Activity.onStop. The VPN keeps running in :bg; only the UI IPC closes. */
@@ -875,14 +928,21 @@ class AppController internal constructor(
     }
 
     fun testGroup(groupTag: String) {
-        if (groupTag !in _testingGroups.value) {
-            _testingGroups.value = _testingGroups.value + groupTag
-        }
         client.urlTest(groupTag)
-        scope.launch {
-            delay(4_000L)
-            _testingGroups.value = _testingGroups.value - groupTag
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            delay(testGroupTimeoutMs)
+            val self = coroutineContext[Job]
+            // Only the timer still registered for this group may clear its spinner;
+            // a superseded timer that already passed delay() must not clear a newer run.
+            if (self != null && groupTestJobs.remove(groupTag, self)) {
+                _testingGroups.update { it - groupTag }
+            }
         }
+        // Replace (and cancel) any previous timer for the same group before the new
+        // one starts, so a quick second tap never loses its in-progress indicator.
+        groupTestJobs.put(groupTag, job)?.cancel()
+        _testingGroups.update { it + groupTag }
+        job.start()
     }
 
     // ------------------------------------------------------------------
@@ -890,7 +950,7 @@ class AppController internal constructor(
     // ------------------------------------------------------------------
 
     private fun reloadProfilesLocked(): ProfileManager {
-        val manager = ProfileManager(coreDirectory)
+        val manager = newProfileManager()
         manager.load()
         _profiles.value = manager.profiles
         _activeProfileId.value = manager.activeProfileId
@@ -905,9 +965,62 @@ class AppController internal constructor(
         }
     }
 
+    /**
+     * Silently refreshes remote profiles whose update interval elapsed. Runs at
+     * most once per five minutes (compare-and-set also blocks re-entry while a
+     * run is in flight). A single failing subscription never blocks the rest and
+     * never raises a user-facing error. Successful updates of the active profile
+     * only mark reloadNeeded; the core is never restarted behind the user's back.
+     */
+    fun maybeAutoUpdateDueProfiles() {
+        val nowMs = System.nanoTime() / 1_000_000L
+        val lastMs = lastDueProfileUpdateAtMs.get()
+        if (lastMs != 0L && nowMs - lastMs < DUE_PROFILE_UPDATE_INTERVAL_MS) return
+        if (!lastDueProfileUpdateAtMs.compareAndSet(lastMs, nowMs)) return
+        scope.launch {
+            try {
+                profileMutex.withLock {
+                    val manager = reloadProfilesLocked()
+                    val due = manager.profiles.filter { manager.isDue(it) }
+                    if (due.isEmpty()) return@withLock
+                    _profileBusy.value = true
+                    try {
+                        for (item in due) {
+                            try {
+                                val updated = manager.updateProfile(item) ?: continue
+                                _profiles.value = manager.profiles
+                                if (updated.id == manager.activeProfileId && _running.value) {
+                                    _reloadNeeded.value = true
+                                }
+                            } catch (cancel: CancellationException) {
+                                throw cancel
+                            } catch (_: Exception) {
+                                // Best-effort background refresh: skip this subscription quietly.
+                            }
+                        }
+                    } finally {
+                        _profiles.value = manager.profiles
+                        _profileBusy.value = false
+                    }
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                // Foreground entry points must never fail because of background refresh.
+            }
+        }
+    }
+
+    /**
+     * Shared import entry for the subscription URL field, clipboard paste and
+     * scanned QR payloads: http(s) links stay online subscriptions, JSON objects
+     * become local profiles, and anything else is rejected as an invalid URL.
+     */
     fun importSubscription(url: String) {
         val trimmed = url.trim()
-        if (!trimmed.startsWith("http://", true) && !trimmed.startsWith("https://", true)) {
+        val isHttp = trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true)
+        val isJson = trimmed.startsWith("{")
+        if (!isHttp && !isJson) {
             emit(UiNotice(R.string.notice_invalid_subscription_url))
             return
         }
@@ -916,7 +1029,18 @@ class AppController internal constructor(
                 _profileBusy.value = true
                 try {
                     val manager = reloadProfilesLocked()
-                    val item = manager.importOnline("", trimmed, intervalMinutes = 60)
+                    val item = if (isJson) {
+                        val bytes = trimmed.toByteArray(StandardCharsets.UTF_8)
+                        if (bytes.size > MAX_PROFILE_BYTES) {
+                            throw IllegalArgumentException(
+                                "配置内容超过 ${formatBackupBytes(MAX_PROFILE_BYTES)} 上限",
+                            )
+                        }
+                        manager.importLocalText(trimmed, name = null)
+                    } else {
+                        manager.importOnline("", trimmed, intervalMinutes = 60)
+                    }
+                    ensureProfileActive(manager, item)
                     _profiles.value = manager.profiles
                     _activeProfileId.value = manager.activeProfileId
                     emit(UiNotice(R.string.notice_profile_imported, listOf(item.name)))
@@ -941,6 +1065,7 @@ class AppController internal constructor(
                     val display = displayName(uri)?.substringBeforeLast('.')?.takeIf { it.isNotBlank() }
                     val manager = reloadProfilesLocked()
                     val imported = manager.importLocal(temp, display)
+                    ensureProfileActive(manager, imported)
                     _profiles.value = manager.profiles
                     _activeProfileId.value = manager.activeProfileId
                     emit(UiNotice(R.string.notice_profile_imported, listOf(imported.name)))
@@ -984,9 +1109,11 @@ class AppController internal constructor(
     }
 
     fun updateProfile(id: String) {
-        _updatingProfileId.value = id
         scope.launch {
             profileMutex.withLock {
+                // Publish the rotating indicator only once this request owns the
+                // profile lock; a queued second request must not steal it early.
+                _updatingProfileId.value = id
                 _profileBusy.value = true
                 try {
                     val manager = reloadProfilesLocked()
@@ -1081,6 +1208,7 @@ class AppController internal constructor(
                         ?: throw NoSuchElementException("Profile not found: $editingId")
                     manager.updateProfileMetadata(existing, name, url, intervalMinutes)
                 }
+                ensureProfileActive(manager, saved)
                 _profiles.value = manager.profiles
                 _activeProfileId.value = manager.activeProfileId
                 if (editingId != null && manager.activeProfileId == editingId) {
@@ -1102,7 +1230,7 @@ class AppController internal constructor(
     /** Reads the profile file body for local clipboard/QR sharing and config export. */
     suspend fun readProfileConfig(id: String): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
-            val manager = ProfileManager(coreDirectory)
+            val manager = newProfileManager()
             manager.load()
             val item = manager.findById(id) ?: throw NoSuchElementException("Profile not found: $id")
             manager.readProfileConfig(item)
@@ -1188,14 +1316,14 @@ class AppController internal constructor(
         _shared.value.ruleSetBaseUrl.trim().ifBlank { RuleSetManager.DEFAULT_BASE_URL }
 
     private fun activeProfilePathForRules(): Path? {
-        val profiles = ProfileManager(coreDirectory)
+        val profiles = newProfileManager()
         return runCatching {
             profiles.load()
             profiles.activeProfilePath()?.takeIf { Files.isRegularFile(it) }
         }.getOrNull() ?: coreDirectory.resolve("config.json").takeIf { Files.isRegularFile(it) }
     }
 
-    private fun refreshRulesLocked(manager: RuleSetManager = RuleSetManager(coreDirectory)): List<RuleSetFileInfo> {
+    private fun refreshRulesLocked(manager: RuleSetManager = newRuleSetManager()): List<RuleSetFileInfo> {
         val activePath = activeProfilePathForRules()
         val shared = _shared.value
         val baseUrl = currentRuleSetBaseUrl()
@@ -1230,7 +1358,7 @@ class AppController internal constructor(
                 _ruleBusy.value = true
                 try {
                     val baseUrl = currentRuleSetBaseUrl()
-                    val manager = RuleSetManager(coreDirectory, defaultBaseUrl = baseUrl)
+                    val manager = newRuleSetManager(defaultBaseUrl = baseUrl)
                     val missing = refreshRulesLocked(manager).filter { it.status == RuleSetStatus.MISSING }
                     if (missing.isEmpty()) {
                         emit(UiNotice(R.string.notice_rules_none_missing))
@@ -1261,7 +1389,7 @@ class AppController internal constructor(
                 try {
                     val baseUrl = currentRuleSetBaseUrl()
                     val shared = _shared.value
-                    val manager = RuleSetManager(coreDirectory, defaultBaseUrl = baseUrl)
+                    val manager = newRuleSetManager(defaultBaseUrl = baseUrl)
                     val activePath = activeProfilePathForRules()
                     refreshRulesLocked(manager)
                     val results = manager.updateAll(
@@ -1282,7 +1410,7 @@ class AppController internal constructor(
     }
 
     private fun finishRuleActionLocked(results: List<RuleSetAcquireResult>) {
-        val manager = RuleSetManager(coreDirectory)
+        val manager = newRuleSetManager()
         refreshRulesLocked(manager)
         val succeeded = results.count { it.succeeded }
         val pending = results.count { it.outcome == RuleSetOutcome.PENDING }
@@ -1303,7 +1431,7 @@ class AppController internal constructor(
         return WebDavEndpoint(saved.webDavUrl, saved.webDavUsername, saved.webDavPassword)
     }
 
-    private fun refreshSyncStateLocked(manager: BackupRestoreManager = BackupRestoreManager(coreDirectory)) {
+    private fun refreshSyncStateLocked(manager: BackupRestoreManager = newBackupManager()) {
         _syncState.value = runCatching { manager.loadSyncState() }.getOrNull()
     }
 
@@ -1335,7 +1463,7 @@ class AppController internal constructor(
             backupMutex.withLock {
                 _backupBusy.value = true
                 try {
-                    val probe = BackupRestoreManager(coreDirectory).probeRemote(endpoint)
+                    val probe = newBackupManager().probeRemote(endpoint)
                     // Only replace the previously working endpoint after a
                     // successful probe; a failed test keeps the saved config.
                     persistEndpointLocked(endpoint)
@@ -1355,8 +1483,38 @@ class AppController internal constructor(
         }
     }
 
-    fun backupNow() {
-        val endpoint = currentEndpoint()
+    /** Saves any edited endpoint draft without reloading the core when it changed. */
+    private suspend fun persistEndpointIfChangedLocked(endpoint: WebDavEndpoint) {
+        settingsMutex.withLock {
+            val saved = _android.value
+            val changed = endpoint.url != saved.webDavUrl ||
+                endpoint.username != saved.webDavUsername ||
+                endpoint.password != saved.webDavPassword
+            if (changed) {
+                val updated = saved.copy(
+                    webDavUrl = endpoint.url,
+                    webDavUsername = endpoint.username,
+                    webDavPassword = endpoint.password,
+                )
+                androidStore.save(updated)
+                _android.value = updated
+            }
+        }
+    }
+
+    fun backupNow() = backupNow(
+        _android.value.webDavUrl,
+        _android.value.webDavUsername,
+        _android.value.webDavPassword,
+    )
+
+    /**
+     * Cloud backup using the endpoint currently shown in the form. A changed
+     * draft is persisted first (without a core reload) so backup never silently
+     * targets the previously saved server.
+     */
+    fun backupNow(url: String, username: String, password: String) {
+        val endpoint = WebDavEndpoint(url.trim(), username, password)
         if (endpoint.url.isBlank()) {
             emit(UiNotice(R.string.notice_webdav_url_missing))
             return
@@ -1366,7 +1524,8 @@ class AppController internal constructor(
                 _backupBusy.value = true
                 _backupConflict.value = null
                 try {
-                    val manager = BackupRestoreManager(coreDirectory)
+                    persistEndpointIfChangedLocked(endpoint)
+                    val manager = newBackupManager()
                     val result = manager.autoBackup(endpoint)
                     refreshSyncStateLocked(manager)
                     when (result.status) {
@@ -1379,14 +1538,15 @@ class AppController internal constructor(
 
                         AutoBackupStatus.SKIPPED_NO_CHANGES -> emit(UiNotice(R.string.notice_backup_up_to_date))
                         AutoBackupStatus.SKIPPED_REMOTE_NEWER -> {
-                            val check = runCatching { manager.checkRemoteConflict(endpoint) }.getOrNull()
+                            // autoBackup already probed the remote manifest; reuse its
+                            // snapshot and the freshly reloaded local baseline instead of
+                            // issuing a second HEAD/PROPFIND/GET round.
+                            val localRevision = (_syncState.value?.lastSyncedRevision ?: 0).coerceAtLeast(0)
                             _backupConflict.value = BackupConflictUi(
-                                remoteSourceDevice = check?.remoteSourceDevice
-                                    ?: result.remoteSourceDevice,
-                                remoteUpdatedAt = check?.remoteUpdatedAt ?: result.remoteUpdatedAt,
-                                remoteLastModified = check?.remoteLastModified ?: result.remoteLastModified,
-                                suggestedRevision = check?.suggestedNextRevision
-                                    ?: ((result.revision.takeIf { it > 0 } ?: 0) + 1),
+                                remoteSourceDevice = result.remoteSourceDevice,
+                                remoteUpdatedAt = result.remoteUpdatedAt,
+                                remoteLastModified = result.remoteLastModified,
+                                suggestedRevision = maxOf(localRevision, result.revision.coerceAtLeast(0)) + 1,
                             )
                         }
 
@@ -1425,7 +1585,7 @@ class AppController internal constructor(
                 _backupBusy.value = true
                 _backupConflict.value = null
                 try {
-                    val manager = BackupRestoreManager(coreDirectory)
+                    val manager = newBackupManager()
                     val result = manager.forceBackup(endpoint)
                     refreshSyncStateLocked(manager)
                     emit(
@@ -1446,12 +1606,31 @@ class AppController internal constructor(
         }
     }
 
-    fun restoreFromCloud() {
-        restoreFromCloud(R.string.notice_restore_done)
-    }
+    fun restoreFromCloud() = restoreFromCloud(
+        _android.value.webDavUrl,
+        _android.value.webDavUsername,
+        _android.value.webDavPassword,
+    )
 
-    private fun restoreFromCloud(@androidx.annotation.StringRes successRes: Int) {
-        val endpoint = currentEndpoint()
+    /** Cloud restore using the current form draft; persists a changed endpoint first. */
+    fun restoreFromCloud(url: String, username: String, password: String) =
+        restoreFromCloud(R.string.notice_restore_done, url, username, password)
+
+    private fun restoreFromCloud(@androidx.annotation.StringRes successRes: Int) =
+        restoreFromCloud(
+            successRes,
+            _android.value.webDavUrl,
+            _android.value.webDavUsername,
+            _android.value.webDavPassword,
+        )
+
+    private fun restoreFromCloud(
+        @androidx.annotation.StringRes successRes: Int,
+        url: String,
+        username: String,
+        password: String,
+    ) {
+        val endpoint = WebDavEndpoint(url.trim(), username, password)
         if (endpoint.url.isBlank()) {
             emit(UiNotice(R.string.notice_webdav_url_missing))
             return
@@ -1461,11 +1640,12 @@ class AppController internal constructor(
                 _backupBusy.value = true
                 _backupConflict.value = null
                 try {
-                    val manager = BackupRestoreManager(coreDirectory)
+                    persistEndpointIfChangedLocked(endpoint)
+                    val manager = newBackupManager()
                     val result = manager.restoreFromWebDav(
                         endpoint = endpoint,
                         repairMissingRuleSets = true,
-                        ruleSetManager = RuleSetManager(coreDirectory),
+                        ruleSetManager = newRuleSetManager(),
                         coreRunning = _running.value,
                     )
                     completeRestoreLocked(result.filesRestored, result.missingRuleSets.size, successRes)
@@ -1483,7 +1663,8 @@ class AppController internal constructor(
             backupMutex.withLock {
                 _backupBusy.value = true
                 try {
-                    val bytes = BackupRestoreManager(coreDirectory).createBackup()
+                    // Local exports may be shared; never include the saved WebDAV password.
+                    val bytes = newBackupManager().createBackup(sanitizeCredentials = true)
                     val output = context.contentResolver.openOutputStream(uri, "w")
                         ?: throw IllegalStateException("Cannot open output document")
                     output.use { it.write(bytes) }
@@ -1503,11 +1684,11 @@ class AppController internal constructor(
                 _backupBusy.value = true
                 try {
                     val bytes = readUriBytes(uri, MAX_BACKUP_BYTES)
-                    val manager = BackupRestoreManager(coreDirectory)
+                    val manager = newBackupManager()
                     val result = manager.restore(
                         zipBytes = bytes,
                         repairMissingRuleSets = true,
-                        ruleSetManager = RuleSetManager(coreDirectory),
+                        ruleSetManager = newRuleSetManager(),
                         coreRunning = _running.value,
                     )
                     completeRestoreLocked(
@@ -1556,35 +1737,43 @@ class AppController internal constructor(
     // Installed apps
     // ------------------------------------------------------------------
 
+    /** Launches the installed-app scan only once, when the picker/connection labels need it. */
+    fun ensureInstalledAppsLoaded() {
+        if (_installedApps.value.isNotEmpty() || _appsLoading.value) return
+        loadInstalledApps()
+    }
+
     @Suppress("DEPRECATION")
     fun loadInstalledApps(force: Boolean = false) {
-        if (appContext == null) return
+        val provider = installedAppsProvider
+        if (appContext == null && provider == null) return
         if (_appsLoading.value || (!force && _installedApps.value.isNotEmpty())) return
         // Reserve the loading slot synchronously so a permission-result callback and
         // the ON_RESUME observer cannot queue duplicate PackageManager scans.
         _appsLoading.value = true
         scope.launch {
             try {
-                val pm = context.packageManager
-                val infos = pm.getInstalledApplications(0)
-                val own = context.packageName
-                val result = infos.asSequence()
-                    .filter { it.packageName != own }
-                    .map { info ->
-                        val isSystem = info.flags.and(ApplicationInfo.FLAG_SYSTEM) != 0 ||
-                            info.flags.and(ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
-                        InstalledApp(
-                            packageName = info.packageName,
-                            label = runCatching { pm.getApplicationLabel(info).toString() }
-                                .getOrDefault(info.packageName),
-                            isSystem = isSystem,
-                        )
-                    }
-                    .sortedWith(compareBy<InstalledApp> { it.isSystem }.thenBy { it.label.lowercase(Locale.getDefault()) })
-                    .toList()
+                val result = provider?.invoke() ?: run {
+                    val pm = context.packageManager
+                    val infos = pm.getInstalledApplications(0)
+                    val own = context.packageName
+                    infos.asSequence()
+                        .filter { it.packageName != own }
+                        .map { info ->
+                            val isSystem = info.flags.and(ApplicationInfo.FLAG_SYSTEM) != 0 ||
+                                info.flags.and(ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
+                            InstalledApp(
+                                packageName = info.packageName,
+                                label = runCatching { pm.getApplicationLabel(info).toString() }
+                                    .getOrDefault(info.packageName),
+                                isSystem = isSystem,
+                            )
+                        }
+                        .sortedWith(compareBy<InstalledApp> { it.isSystem }.thenBy { it.label.lowercase(Locale.getDefault()) })
+                        .toList()
+                }
                 _installedApps.value = result
                 _appsLoadFailed.value = false
-                AppIconCache.preload(context, result.map { it.packageName })
             } catch (_: SecurityException) {
                 // Missing OEM installed-app permission is an expected, recoverable
                 // state: the picker renders its inline grant empty state instead.
@@ -1662,8 +1851,13 @@ class AppController internal constructor(
 
     override fun close() {
         cancelConnectivityCheck(resetProxy = false)
+        groupTestJobs.clear()
         runCatching { client.close() }
         scope.cancel()
+        if (ownsHttpClient && sharedHttpClientDelegate.isInitialized()) {
+            runCatching { sharedHttpClient.dispatcher.executorService.shutdown() }
+            runCatching { sharedHttpClient.connectionPool.evictAll() }
+        }
     }
 
     companion object {

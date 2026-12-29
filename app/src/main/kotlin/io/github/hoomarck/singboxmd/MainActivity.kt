@@ -2,6 +2,7 @@ package io.github.hoomarck.singboxmd
 
 import android.Manifest
 import android.app.Activity
+import android.app.Application
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
@@ -17,6 +18,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalResources
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.ViewModelProvider
 import io.github.hoomarck.singboxmd.coresync.AppSettingsAstStore
 import io.github.hoomarck.singboxmd.ui.AppController
 import io.github.hoomarck.singboxmd.ui.AppLocales
@@ -56,7 +59,7 @@ class MainActivity : AppCompatActivity() {
         android.util.Log.d(TAG, "MainActivity onCreate")
         applyStoredLocale()
         enableEdgeToEdge()
-        controller = AppController(application)
+        controller = ViewModelProvider(this)[AppControllerViewModel::class.java].controller
         // Consume the tile trigger even on recreation so a configuration change
         // cannot replay an old auto-connect request.
         consumeAutoConnectExtra(intent, allowTrigger = savedInstanceState == null)
@@ -98,12 +101,6 @@ class MainActivity : AppCompatActivity() {
         super.onStop()
     }
 
-    override fun onDestroy() {
-        android.util.Log.d(TAG, "MainActivity onDestroy")
-        if (::controller.isInitialized) controller.close()
-        super.onDestroy()
-    }
-
     private fun consumeAutoConnectExtra(intent: Intent?, allowTrigger: Boolean) {
         if (intent == null) return
         val requested = intent.getBooleanExtra(EXTRA_AUTO_CONNECT_VPN, false)
@@ -143,5 +140,19 @@ class MainActivity : AppCompatActivity() {
         private const val TAG: String = "SingboxMDMain"
         const val EXTRA_AUTO_CONNECT_VPN: String =
             "io.github.hoomarck.singboxmd.extra.AUTO_CONNECT_VPN"
+    }
+}
+
+/**
+ * Owns the main-process controller for the lifetime of the Activity's
+ * ViewModelStore. Configuration changes (rotation, multi-window, dark mode or
+ * font size changes) reuse the same controller, so downloads, syncs and dialog
+ * state survive; only leaving the Activity for good clears the store.
+ */
+internal class AppControllerViewModel(application: Application) : AndroidViewModel(application) {
+    val controller: AppController = AppController(application)
+
+    override fun onCleared() {
+        controller.close()
     }
 }

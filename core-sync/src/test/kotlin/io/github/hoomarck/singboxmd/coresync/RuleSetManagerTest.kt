@@ -5,6 +5,7 @@ import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
 import mockwebserver3.RecordedRequest
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.MediaType.Companion.toMediaType
@@ -404,22 +405,68 @@ class RuleSetManagerTest {
     }
 
     @Test
-    fun mirror_isNeverUsedForHttpErrors_orCustomRuleSetTemplates() {
-        val httpSeen = ArrayList<String>()
-        val httpClient = OkHttpClient.Builder().addInterceptor { chain ->
-            val request = chain.request()
-            httpSeen.add(request.url.toString())
-            syntheticResponse(request, 502, "upstream error".toByteArray())
-        }.build()
-        val httpRoot = temporaryFolder.newFolder("no-mirror-http").toPath()
-        val httpResult = RuleSetManager(httpRoot, client = httpClient).acquireRuleSet("geosite_example.json")
-        assertEquals(RuleSetOutcome.FAILED, httpResult.outcome)
-        assertTrue(
-            "Non-transport HTTP failures must not hit jsDelivr: $httpSeen",
-            httpSeen.all { it.startsWith("https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/") },
-        )
-        assertEquals(2, httpSeen.size)
+    fun mirror_fallsBackOn429And503_andSucceedsFromMirror() {
+        for (directCode in listOf(429, 503)) {
+            val srs = sampleSrs(41 + directCode % 10)
+            val seen = ArrayList<String>()
+            val client = OkHttpClient.Builder().addInterceptor { chain ->
+                val request = chain.request()
+                seen.add(request.url.toString())
+                when (request.url.host) {
+                    "raw.githubusercontent.com" -> syntheticResponse(request, directCode, "rate limited".toByteArray())
+                    "fastly.jsdelivr.net" -> {
+                        assertEquals(
+                            "/gh/MetaCubeX/meta-rules-dat@sing/geo/geosite/example.srs",
+                            request.url.encodedPath,
+                        )
+                        syntheticResponse(request, 200, srs)
+                    }
+                    else -> throw AssertionError("Unexpected host: " + request.url)
+                }
+            }.build()
+            val root = temporaryFolder.newFolder("jsdelivr-http-$directCode").toPath()
+            val result = RuleSetManager(root, client = client).acquireRuleSet("geosite_example.json")
+            assertEquals("HTTP $directCode should fall back to the mirror", RuleSetOutcome.DOWNLOADED, result.outcome)
+            assertEquals(RuleSetFormat.BINARY, result.format)
+            assertArrayEquals(srs, Files.readAllBytes(result.destination!!))
+            assertEquals(
+                listOf(
+                    "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/example.srs",
+                    "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geosite/example.srs",
+                ),
+                seen,
+            )
+        }
+    }
 
+    @Test
+    fun direct404_doesNotUseMirror_andFallsBackToJson() {
+        val seen = ArrayList<String>()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            seen.add(request.url.toString())
+            when {
+                request.url.host == "fastly.jsdelivr.net" -> throw AssertionError("404 must not use mirror")
+                request.url.encodedPath.endsWith(".srs") -> syntheticResponse(request, 404, "not found".toByteArray())
+                else -> syntheticResponse(request, 200, VALID_SOURCE_RULES.toByteArray())
+            }
+        }.build()
+        val root = temporaryFolder.newFolder("direct-404-json").toPath()
+        val result = RuleSetManager(root, client = client).acquireRuleSet("geosite_example.json")
+        assertEquals(RuleSetOutcome.DOWNLOADED, result.outcome)
+        assertEquals(RuleSetFormat.SOURCE, result.format)
+        assertTrue(result.fallbackToJson)
+        assertEquals(
+            listOf(
+                "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/example.srs",
+                "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/example.json",
+            ),
+            seen,
+        )
+    }
+
+    @Test
+    fun mirror_isNeverUsedForCustomRuleSetTemplates() {
         val customSeen = ArrayList<String>()
         val customClient = OkHttpClient.Builder().addInterceptor { chain ->
             val request = chain.request()
@@ -440,6 +487,32 @@ class RuleSetManagerTest {
             ),
             customSeen,
         )
+    }
+
+    @Test
+    fun oversizedRuleSetResponse_isRejectedWithBoundedRead() {
+        val seen = ArrayList<String>()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            seen.add(request.url.toString())
+            Response.Builder()
+                .request(request)
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .header("Content-Length", (RuleSetManager.MAX_RULESET_RESPONSE_BYTES + 1L).toString())
+                .body("small".toResponseBody("application/octet-stream".toMediaType()))
+                .build()
+        }.build()
+        val root = temporaryFolder.newFolder("oversized-ruleset").toPath()
+        val result = RuleSetManager(
+            root,
+            client = client,
+            defaultBaseUrl = "https://rules.example.invalid/{category}/{short}.json",
+        ).acquireRuleSet("geosite_example.json")
+        assertEquals(RuleSetOutcome.FAILED, result.outcome)
+        assertTrue(result.error.orEmpty().contains("上限"))
+        assertEquals(2, seen.size)
     }
 
     @Test

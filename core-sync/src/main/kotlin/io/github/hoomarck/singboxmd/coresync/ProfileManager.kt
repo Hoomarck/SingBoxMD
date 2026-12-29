@@ -50,11 +50,21 @@ data class ProfileSummary(
  */
 class ProfileManager(
     private val coreDirectory: Path,
-    private val client: OkHttpClient = OkHttpClient(),
+    private val client: OkHttpClient? = null,
     private val clock: Clock = Clock.systemUTC(),
     private val userAgent: String = WINDOWS_USER_AGENT,
     private val settingsStore: AppSettingsAstStore = AppSettingsAstStore(coreDirectory),
 ) {
+    // Local-only operations must never construct an HTTP client (and its
+    // dispatcher threads/connection pool): only downloads materialize it.
+    private val httpClientDelegate = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        client ?: HttpClients.defaultClient()
+    }
+    private val httpClient: OkHttpClient get() = httpClientDelegate.value
+
+    /** Test/diagnostic hook: whether the lazy network client has been materialized. */
+    internal val isHttpClientInitialized: Boolean get() = httpClientDelegate.isInitialized()
+
     private val profilesDirectory: Path = coreDirectory.resolve("profiles")
     private val storePath: Path = coreDirectory.resolve("profiles.json")
     private val mutableProfiles: MutableList<ProfileItem> = ArrayList()
@@ -101,7 +111,16 @@ class ProfileManager(
             }
         }
         if (mutableProfiles.isEmpty()) {
-            migrateDefaultConfig()
+            // Migrate legacy config.json only on a truly fresh store. An existing
+            // profiles.json with an empty Profiles list (for example after deleting
+            // the last subscription) must never resurrect a ghost default entry.
+            val legacyConfig = coreDirectory.resolve("config.json")
+            if (!Files.exists(storePath) && Files.isRegularFile(legacyConfig)) {
+                migrateDefaultConfig()
+            } else if (activeProfileId.isNotEmpty()) {
+                activeProfileId = ""
+                settingsStore.patchActiveProfileId("")
+            }
             return
         }
         if (activeProfileId.isEmpty() || mutableProfiles.none { it.id == activeProfileId }) {
@@ -145,7 +164,24 @@ class ProfileManager(
     /** Validates and copies a local JSON config into profiles/<generated-id>.json. */
     fun importLocal(sourcePath: Path, name: String? = null): ProfileItem {
         val text = FileSupport.readText(sourcePath)
-        validateProfileText(text, sourcePath.toString())
+        val resolvedName = if (name.isNullOrBlank()) {
+            sourcePath.fileName.toString().substringBeforeLast('.')
+        } else {
+            name.trim()
+        }
+        return storeLocalProfile(text, resolvedName, sourcePath.toString())
+    }
+
+    /**
+     * Validates JSON text pasted from the clipboard or received through a QR code
+     * and stores it as a local profile. Invalid or non-object JSON throws IOException
+     * without touching profiles.json or profiles/.
+     */
+    fun importLocalText(text: String, name: String? = null): ProfileItem =
+        storeLocalProfile(text, name, "本地配置文本")
+
+    private fun storeLocalProfile(text: String, name: String?, sourceLabel: String): ProfileItem {
+        validateProfileText(text, sourceLabel)
         val id = newId()
         val fileName = "$id.json"
         val target = profilesDirectory.resolve(fileName)
@@ -153,7 +189,7 @@ class ProfileManager(
         FileSupport.writeTextAtomically(target, text)
         val item = ProfileItem(
             id = id,
-            name = if (name.isNullOrBlank()) sourcePath.fileName.toString().substringBeforeLast('.') else name.trim(),
+            name = if (name.isNullOrBlank()) "本地配置 ${mutableProfiles.size + 1}" else name.trim(),
             isRemote = false,
             fileName = fileName,
             lastUpdated = nowText(),
@@ -211,7 +247,12 @@ class ProfileManager(
             // Windows ignores file deletion failures and still removes the metadata entry.
         }
         mutableProfiles.removeAt(index)
-        if (item.id == activeProfileId && mutableProfiles.isNotEmpty()) {
+        if (mutableProfiles.isEmpty()) {
+            if (activeProfileId.isNotEmpty() || item.id == activeProfileId) {
+                activeProfileId = ""
+                settingsStore.patchActiveProfileId("")
+            }
+        } else if (item.id == activeProfileId || mutableProfiles.none { it.id == activeProfileId }) {
             activeProfileId = mutableProfiles.first().id
             settingsStore.patchActiveProfileId(activeProfileId)
         }
@@ -346,10 +387,12 @@ class ProfileManager(
 
     private fun download(url: String): DownloadedProfile {
         val request = Request.Builder().url(url).header("User-Agent", userAgent).get().build()
-        client.newCall(request).execute().use { response ->
+        httpClient.newCall(request).execute().use { response ->
             if (!response.isSuccessful) throw IOException("订阅下载失败：HTTP ${response.code} ($url)")
             val userInfo = parseSubscriptionUserInfo(response.headers("Subscription-Userinfo").firstOrNull())
-            val text = response.body?.string() ?: throw IOException("订阅响应为空：$url")
+            val bytes = BoundedIo.readResponse(response, MAX_PROFILE_RESPONSE_BYTES, "订阅响应")
+            if (bytes.isEmpty()) throw IOException("订阅响应为空：$url")
+            val text = bytes.toString(FileSupport.UTF8)
             validateProfileText(text, url)
             return DownloadedProfile(text, userInfo)
         }
@@ -359,6 +402,7 @@ class ProfileManager(
 
     companion object {
         const val WINDOWS_USER_AGENT: String = "sing-box/1.13.7"
+        const val MAX_PROFILE_RESPONSE_BYTES: Int = 16 * 1024 * 1024
         const val DEFAULT_LOCAL_CONFIG: String = "{\"outbounds\":[{\"type\":\"direct\",\"tag\":\"direct\"}]}"
 
         /** Same scheme rule as Windows import / Android controller URL validation. */

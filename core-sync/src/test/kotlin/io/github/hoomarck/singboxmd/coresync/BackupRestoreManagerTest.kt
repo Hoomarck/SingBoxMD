@@ -12,7 +12,11 @@ import mockwebserver3.Dispatcher
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
 import mockwebserver3.RecordedRequest
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -24,6 +28,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
 
@@ -474,6 +479,95 @@ class BackupRestoreManagerTest {
         assertEquals("", loaded.webDavUrl)
         assertEquals("", loaded.webDavUsername)
         assertEquals("", loaded.webDavPassword)
+    }
+
+    @Test
+    fun restore_rejectsZipBombEntryAboveSixteenMegabytes() {
+        val core = temporaryFolder.newFolder("zip-bomb-entry").toPath()
+        val huge = ByteArray(BackupRestoreManager.MAX_ARCHIVE_ENTRY_BYTES + 1) { ' '.code.toByte() }
+        val zip = buildZip(listOf("config.json" to huge))
+        assertTrue("test archive should be tiny despite huge expansion", zip.size < 100_000)
+        val error = assertThrows(UnsafeArchiveException::class.java) {
+            BackupRestoreManager(core, OkHttpClient()).restore(zip)
+        }
+        assertTrue(error.message.orEmpty().contains("上限"))
+        assertFalse(Files.exists(core.resolve("config.json")))
+    }
+
+    @Test
+    fun tryReadManifest_rejectsOversizedManifest() {
+        val core = temporaryFolder.newFolder("oversized-manifest").toPath()
+        val hugeManifest = "{\"x\":\"" + "a".repeat(BackupRestoreManager.MAX_MANIFEST_BYTES) + "\"}"
+        val zip = buildTextZip("sync_manifest.json" to hugeManifest)
+        val manager = BackupRestoreManager(core, OkHttpClient())
+        val error = assertThrows(UnsafeArchiveException::class.java) { manager.tryReadManifest(zip) }
+        assertTrue(error.message.orEmpty().contains("上限"))
+    }
+
+    @Test
+    fun downloadFromWebDav_rejectsOversizedResponseWithoutBuffering() {
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            Response.Builder()
+                .request(chain.request())
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .header("Content-Length", (BackupRestoreManager.MAX_WEBDAV_DOWNLOAD_BYTES + 1L).toString())
+                .body("small".toResponseBody("application/zip".toMediaType()))
+                .build()
+        }.build()
+        val core = temporaryFolder.newFolder("oversized-download").toPath()
+        val manager = BackupRestoreManager(core, client)
+        val error = assertThrows(IOException::class.java) {
+            manager.downloadFromWebDav(WebDavEndpoint("https://dav.example.invalid/root", "alice", "secret"))
+        }
+        assertTrue(error.message.orEmpty().contains("上限"))
+    }
+
+    @Test
+    fun localExport_sanitizesWebDavPassword_andRestorePreservesItOnlyForSameAccount() {
+        val core = temporaryFolder.newFolder("sanitize-export").toPath()
+        val manager = BackupRestoreManager(core, OkHttpClient())
+        manager.saveAndroidSettings(
+            AndroidSettings(
+                webDavUrl = "https://dav.example.invalid/root",
+                webDavUsername = "alice",
+                webDavPassword = "local-secret",
+            ),
+        )
+        val sanitized = manager.createBackup(sanitizeCredentials = true)
+        val entries = readZipEntries(sanitized)
+        val archived = SharedJson.decodeFromString(
+            AndroidSettings.serializer(),
+            entries.getValue("android_settings.json").toString(Charsets.UTF_8),
+        )
+        assertEquals("", archived.webDavPassword)
+        assertEquals("alice", archived.webDavUsername)
+        assertEquals("https://dav.example.invalid/root", archived.webDavUrl)
+        assertEquals("on-disk password must stay untouched", "local-secret", manager.loadAndroidSettings().webDavPassword)
+        assertTrue(readUtf8(core.resolve("android_settings.json")).contains("local-secret"))
+
+        val plain = SharedJson.decodeFromString(
+            AndroidSettings.serializer(),
+            readZipEntries(manager.createBackup()).getValue("android_settings.json").toString(Charsets.UTF_8),
+        )
+        assertEquals("default backup keeps cloud contract unchanged", "local-secret", plain.webDavPassword)
+
+        val restored = manager.restore(sanitized)
+        assertEquals(1, restored.filesRestored)
+        assertEquals("same-account restore keeps the local password", "local-secret", manager.loadAndroidSettings().webDavPassword)
+
+        val otherCore = temporaryFolder.newFolder("sanitize-other-account").toPath()
+        val other = BackupRestoreManager(otherCore, OkHttpClient())
+        other.saveAndroidSettings(
+            AndroidSettings(
+                webDavUrl = "https://dav.example.invalid/root",
+                webDavUsername = "bob",
+                webDavPassword = "other-secret",
+            ),
+        )
+        other.restore(sanitized)
+        assertEquals("different account must not inherit another password", "", other.loadAndroidSettings().webDavPassword)
     }
 
     private fun managerAndroidSettingsJson(): ByteArray =

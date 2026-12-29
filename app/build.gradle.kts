@@ -12,7 +12,7 @@ require(requestedAbiVariant == "arm64-v8a" || requestedAbiVariant == "universal"
     "Unsupported singboxmd.abiVariant=$requestedAbiVariant (expected arm64-v8a or universal)"
 }
 val requestedVersionName = providers.gradleProperty("singboxmd.versionName")
-    .orElse("1.0.0")
+    .orElse("1.1.0")
     .get()
     .trim()
     .removePrefix("v")
@@ -20,7 +20,7 @@ require(requestedVersionName.matches(Regex("^[0-9]+\\.[0-9]+\\.[0-9]+([-.][0-9A-
     "Unsupported singboxmd.versionName=$requestedVersionName (expected semantic version, without a leading v)"
 }
 val requestedVersionCode = providers.gradleProperty("singboxmd.versionCode")
-    .orElse("10000")
+    .orElse("10100")
     .get()
     .toIntOrNull() ?: error("singboxmd.versionCode must be a positive integer")
 require(requestedVersionCode > 0) { "singboxmd.versionCode must be positive" }
@@ -45,7 +45,8 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
@@ -62,9 +63,26 @@ android {
         compose = true
     }
 
+    androidResources {
+        // Base values/ is Simplified Chinese; keep only the three shipped locales.
+        localeFilters += listOf("en", "zh-rTW")
+    }
+
     packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+        dex {
+            useLegacyPackaging = true
+        }
         resources {
-            excludes += "/META-INF/{AL2.0,LGPL2.1}"
+            excludes += setOf(
+                "/META-INF/{AL2.0,LGPL2.1}",
+                "/META-INF/*.kotlin_module",
+                "/META-INF/versions/**",
+                "DebugProbesKt.bin",
+                "kotlin-tooling-metadata.json",
+            )
         }
     }
 }
@@ -84,7 +102,6 @@ dependencies {
     // Only the main-process UI references these dependencies; :bg stays UI-free.
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.compose.material3)
-    implementation(libs.androidx.compose.material.icons.extended)
     implementation(libs.androidx.compose.ui)
     implementation(libs.androidx.compose.ui.tooling.preview)
     debugImplementation(libs.androidx.compose.ui.tooling)
@@ -92,7 +109,6 @@ dependencies {
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.appcompat)
     implementation(libs.androidx.lifecycle.runtime.compose)
-    implementation(libs.androidx.navigation.compose)
 
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.serialization.json)
@@ -101,7 +117,9 @@ dependencies {
     implementation(libs.androidx.camera.core)
     implementation(libs.androidx.camera.camera2)
     implementation(libs.androidx.camera.lifecycle)
-    implementation(libs.androidx.camera.view)
+    implementation(libs.androidx.camera.view) {
+        exclude(group = "androidx.camera", module = "camera-video")
+    }
     implementation(libs.zxing.core)
 
     testImplementation(libs.junit)

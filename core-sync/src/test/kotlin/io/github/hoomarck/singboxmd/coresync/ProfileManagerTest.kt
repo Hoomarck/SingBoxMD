@@ -9,7 +9,11 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -325,5 +329,98 @@ class ProfileManagerTest {
         assertThrows(IllegalArgumentException::class.java) { manager.addProfile("x", "ftp://not-http", 0) }
         assertThrows(IllegalArgumentException::class.java) { manager.addProfile("x", "", -1) }
         assertEquals(2, manager.profiles.size)
+    }
+
+    @Test
+    fun importLocalText_validatesAndStoresLocalProfile_withDefaultAndExplicitNames() {
+        val root = temporaryFolder.newFolder("local-text").toPath()
+        val manager = ProfileManager(root)
+        val text = """{"outbounds":[{"type":"socks","tag":"本地 01"},{"type":"socks","tag":"剩余流量：12 GB"},{"type":"direct","tag":"direct"}]}"""
+        val first = manager.importLocalText(text)
+        assertEquals("本地配置 1", first.name)
+        assertFalse(first.isRemote)
+        assertEquals("", first.url)
+        assertEquals(2, first.nodeCount)
+        assertEquals("剩余 12 GB", first.parsedTrafficHint)
+        assertEquals(text, manager.readProfileConfig(first))
+        assertEquals("${first.id}.json", first.fileName)
+
+        val second = manager.importLocalText("""{"outbounds":[]}""", "  手动命名  ")
+        assertEquals("手动命名", second.name)
+        assertEquals("本地配置 3", manager.importLocalText("""{"outbounds":[]}""").name)
+        assertFalse("text import is local-only and must not create an HTTP client", manager.isHttpClientInitialized)
+
+        val reloaded = ProfileManager(root)
+        reloaded.load()
+        assertEquals(listOf(first.id, second.id), reloaded.profiles.take(2).map { it.id })
+        assertEquals(text, reloaded.readProfileConfig(reloaded.findById(first.id)!!))
+    }
+
+    @Test
+    fun importLocalText_rejectsInvalidJsonWithoutSideEffects_andImportLocalKeepsFileNameDefault() {
+        val root = temporaryFolder.newFolder("local-text-invalid").toPath()
+        val manager = ProfileManager(root)
+        assertThrows(IOException::class.java) { manager.importLocalText("{ broken") }
+        assertThrows(IOException::class.java) { manager.importLocalText("[1,2,3]") }
+        assertTrue(manager.profiles.isEmpty())
+        assertFalse(Files.exists(root.resolve("profiles.json")))
+
+        val source = temporaryFolder.newFile("clipboard-source.json").toPath()
+        writeUtf8(source, """{"outbounds":[]}""")
+        val item = manager.importLocal(source)
+        assertEquals("clipboard-source", item.name)
+        assertFalse(item.isRemote)
+    }
+
+    @Test
+    fun download_rejectsOversizedSubscriptionResponseWithoutReadingIt() {
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            Response.Builder()
+                .request(chain.request())
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .header("Content-Length", (ProfileManager.MAX_PROFILE_RESPONSE_BYTES + 1L).toString())
+                .body("{}".toResponseBody("application/json".toMediaType()))
+                .build()
+        }.build()
+        val root = temporaryFolder.newFolder("oversized-profile").toPath()
+        val manager = ProfileManager(root, client)
+        val error = assertThrows(IOException::class.java) {
+            manager.importOnline("超大订阅", "https://sub.example.invalid/oversized", 60)
+        }
+        assertTrue(error.message.orEmpty().contains("上限"))
+        assertTrue(manager.profiles.isEmpty())
+    }
+
+    @Test
+    fun deleteLastProfile_clearsActiveId_andReloadNeverCreatesGhostDefault() {
+        val root = temporaryFolder.newFolder("delete-last-profile").toPath()
+        val manager = ProfileManager(root)
+        val item = manager.createLocal("唯一订阅")
+        manager.load()
+        assertEquals(item.id, manager.activeProfileId)
+        val stored = manager.findById(item.id)!!
+        assertTrue(manager.delete(stored))
+        assertTrue(manager.profiles.isEmpty())
+        assertEquals("", manager.activeProfileId)
+        val settings = RelaxedJson.parseToJsonElement(readUtf8(root.resolve("app_settings.json"))).jsonObject
+        assertEquals("", settings.getValue("ActiveProfileId").jsonPrimitive.content)
+
+        val reloaded = ProfileManager(root)
+        reloaded.load()
+        assertTrue("deleting the last subscription must not resurrect a ghost default", reloaded.profiles.isEmpty())
+        assertEquals("", reloaded.activeProfileId)
+        assertTrue(Files.exists(root.resolve("profiles.json")))
+    }
+
+    @Test
+    fun load_freshEmptyDirectoryWithoutConfig_doesNotCreateGhostDefault() {
+        val root = temporaryFolder.newFolder("fresh-empty-load").toPath()
+        val manager = ProfileManager(root)
+        manager.load()
+        assertTrue(manager.profiles.isEmpty())
+        assertEquals("", manager.activeProfileId)
+        assertFalse(Files.exists(root.resolve("profiles.json")))
     }
 }

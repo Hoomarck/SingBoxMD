@@ -32,7 +32,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Foreground notification owned exclusively by the :bg process. It displays
@@ -42,10 +41,13 @@ import java.util.concurrent.atomic.AtomicReference
  */
 class ServiceNotification(private val service: SingboxMdVpnService) : CommandClientHandler {
     private val manager = service.getSystemService(NotificationManager::class.java)
+    @Volatile
     private var scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val observing = AtomicBoolean(false)
-    private val lastContent = AtomicReference("")
-    private val lastRateText = AtomicReference("")
+    private val lock = Any()
+    private var lastContent = ""
+    private var lastRateText = ""
+    @Volatile
     private var rateLoopJob: Job? = null
 
     @Volatile
@@ -67,19 +69,25 @@ class ServiceNotification(private val service: SingboxMdVpnService) : CommandCli
         manager.createNotificationChannel(channel)
     }
 
+    /**
+     * Must be called synchronously from onStartCommand (main thread) for every
+     * START/RELOAD. Always re-promotes the service with startForeground(); the
+     * previous content check could skip promotion during a quick STOP -> START.
+     */
     fun showStarting() {
         ensureScope()
         val text = service.getString(R.string.notification_starting)
-        if (lastContent.get() == "") {
+        synchronized(lock) {
             startForegroundWith(text)
-        } else {
-            publish(text)
         }
     }
 
     fun showConnected() {
-        lastRateText.set("")
-        publish(service.getString(R.string.notification_connected))
+        val text = service.getString(R.string.notification_connected)
+        synchronized(lock) {
+            lastRateText = ""
+            publishLocked(text)
+        }
     }
 
     fun showFailed(message: String?) {
@@ -87,18 +95,28 @@ class ServiceNotification(private val service: SingboxMdVpnService) : CommandCli
         publish(if (message.isNullOrBlank()) prefix else "$prefix: $message")
     }
 
+    /** Caller must hold [lock]. */
     private fun startForegroundWith(text: String) {
         val notification = buildNotification(text)
-        lastContent.set(text)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             service.startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         } else {
             service.startForeground(NOTIFICATION_ID, notification)
         }
+        lastContent = text
+        lastRateText = ""
     }
 
     private fun publish(text: String) {
-        if (lastContent.getAndSet(text) == text) return
+        synchronized(lock) {
+            publishLocked(text)
+        }
+    }
+
+    /** Caller must hold [lock]; protects content dedupe and notification updates. */
+    private fun publishLocked(text: String) {
+        if (lastContent == text) return
+        lastContent = text
         manager.notify(NOTIFICATION_ID, buildNotification(text))
     }
 
@@ -175,7 +193,10 @@ class ServiceNotification(private val service: SingboxMdVpnService) : CommandCli
 
     override fun connected() = Unit
 
-    override fun disconnected(message: String) {
+    // gomobile exposes every Go string/interface argument as a nullable platform
+    // type. Keeping these parameters nullable prevents checkNotNullParameter from
+    // being emitted at the JNI callback boundary.
+    override fun disconnected(message: String?) {
         disconnectSignal?.complete(Unit)
     }
 
@@ -183,31 +204,40 @@ class ServiceNotification(private val service: SingboxMdVpnService) : CommandCli
 
     override fun setDefaultLogLevel(level: Int) = Unit
 
-    override fun initializeClashMode(modeList: StringIterator, currentMode: String) = Unit
+    override fun initializeClashMode(modeList: StringIterator?, currentMode: String?) = Unit
 
-    override fun updateClashMode(newMode: String) = Unit
+    override fun updateClashMode(newMode: String?) = Unit
 
-    override fun writeGroups(message: OutboundGroupIterator) = Unit
+    override fun writeGroups(message: OutboundGroupIterator?) = Unit
 
-    override fun writeOutbounds(message: OutboundGroupItemIterator) = Unit
+    override fun writeOutbounds(message: OutboundGroupItemIterator?) = Unit
 
-    override fun writeLogs(message: LogIterator) = Unit
+    override fun writeLogs(message: LogIterator?) = Unit
 
-    override fun writeConnectionEvents(events: ConnectionEvents) = Unit
+    override fun writeConnectionEvents(events: ConnectionEvents?) = Unit
 
-    override fun writeStatus(status: StatusMessage) {
-        if (!observing.get()) return
+    override fun writeStatus(status: StatusMessage?) {
+        if (status == null || !observing.get()) return
         val statusSnapshot = CoreStatusSnapshot(
             trafficAvailable = status.trafficAvailable,
             uplinkBytesPerSecond = status.uplink,
             downlinkBytesPerSecond = status.downlink,
         )
         val rates = "↑ ${formatRate(statusSnapshot.uplinkBytesPerSecond)}  ↓ ${formatRate(statusSnapshot.downlinkBytesPerSecond)}"
-        if (lastRateText.getAndSet(rates) == rates) return
-        publish("${service.getString(R.string.notification_connected)}  $rates")
+        val connected = service.getString(R.string.notification_connected)
+        synchronized(lock) {
+            if (!observing.get() || lastRateText == rates) return
+            lastRateText = rates
+            publishLocked("$connected  $rates")
+        }
     }
 
-    fun close() {
+    /**
+     * Stops rate observation. When [stopForeground] is true (normal STOP or
+     * onDestroy) the foreground notification is removed as well; when false a
+     * superseded STOP leaves the notification for the newer START command.
+     */
+    fun close(stopForeground: Boolean = true) {
         observing.set(false)
         disconnectSignal?.complete(Unit)
         rateLoopJob?.cancel()
@@ -216,10 +246,16 @@ class ServiceNotification(private val service: SingboxMdVpnService) : CommandCli
         observer = null
         if (client != null) runCatching { client.disconnect() }
         scope.cancel()
-        manager.cancel(NOTIFICATION_ID)
-        service.stopForeground(Service.STOP_FOREGROUND_REMOVE)
-        lastContent.set("")
-        lastRateText.set("")
+        synchronized(lock) {
+            if (stopForeground) {
+                manager.cancel(NOTIFICATION_ID)
+                service.stopForeground(Service.STOP_FOREGROUND_REMOVE)
+                lastContent = ""
+                lastRateText = ""
+            } else {
+                lastRateText = ""
+            }
+        }
     }
 
     private companion object {

@@ -59,11 +59,16 @@ class LibboxClient internal constructor(
 
     private val settingsStore = AppSettingsAstStore(filesDir)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    // Outlives scope so native bridge teardown in close() can finish off the
+    // caller's thread even after scope is cancelled.
+    private val teardownScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val stateLock = Any()
     private val logBuffer = LogRingBuffer(logCapacity)
 
     @Volatile
     private var shouldRun = false
+    @Volatile
+    private var connectionsObserved = false
     private var generation = 0L
     private var activeBridge: CommandBridge? = null
     private var reconnectJob: Job? = null
@@ -96,6 +101,10 @@ class LibboxClient internal constructor(
 
     private val _lastError = MutableStateFlow<String?>(null)
     val lastError = _lastError.asStateFlow()
+
+    // Last error raised by launchCommand; guarded by stateLock. Only this exact
+    // error may be cleared when a later command succeeds.
+    private var lastCommandError: String? = null
 
     @Volatile
     private var lastReloadRequestAtNanos: Long? = null
@@ -212,6 +221,19 @@ class LibboxClient internal constructor(
         }
     }
 
+    /**
+     * Requests connection snapshot mapping only while the Connections UI is
+     * visible. The observation flag survives reconnects and is re-applied to
+     * every newly created bridge; native bridge calls happen on the IO scope.
+     */
+    fun setConnectionsObserved(observed: Boolean) {
+        connectionsObserved = observed
+        scope.launch {
+            val bridge = synchronized(stateLock) { activeBridge } ?: return@launch
+            runCatching { bridge.setConnectionsObserved(observed) }
+        }
+    }
+
     /** Explicitly closes the subscription stream and stops automatic reconnect. */
     fun disconnect() {
         val bridgeToClose: CommandBridge?
@@ -268,6 +290,7 @@ class LibboxClient internal constructor(
                     return
                 }
                 bridge.connect()
+                runCatching { bridge.setConnectionsObserved(connectionsObserved) }
                 attempt = 0
                 val reason = signal.await()
                 if (reason != null) ifCurrent(currentGeneration) { recordIpcStreamError(reason) }
@@ -400,16 +423,32 @@ class LibboxClient internal constructor(
     private fun launchCommand(name: String, block: (CommandBridge) -> Unit) {
         val bridge = synchronized(stateLock) { activeBridge }
         if (bridge == null || _connection.value != CoreConnectionState.CONNECTED) {
-            _lastError.value = "$name: core IPC is not connected"
+            setCommandError("$name: core IPC is not connected")
             return
         }
         scope.launch {
             try {
                 block(bridge)
-                _lastError.value = null
+                synchronized(stateLock) {
+                    // A successful command clears only an earlier command failure.
+                    // External/VPN/core errors (reportExternalError, startCore,
+                    // reloadCore, IPC stream errors) must stay visible.
+                    val commandError = lastCommandError
+                    if (commandError != null && _lastError.value == commandError) {
+                        _lastError.value = null
+                    }
+                    lastCommandError = null
+                }
             } catch (error: Throwable) {
-                _lastError.value = "$name: ${error.message ?: error.javaClass.simpleName}"
+                setCommandError("$name: ${error.message ?: error.javaClass.simpleName}")
             }
+        }
+    }
+
+    private fun setCommandError(message: String) {
+        synchronized(stateLock) {
+            lastCommandError = message
+            _lastError.value = message
         }
     }
 
@@ -470,8 +509,14 @@ class LibboxClient internal constructor(
             bridgeToClose = activeBridge
             activeBridge = null
         }
-        runCatching { bridgeToClose?.disconnect() }
-        runCatching { bridgeToClose?.close() }
+        if (bridgeToClose != null) {
+            // Native bridge teardown can block on the IPC socket; never run it
+            // synchronously on the caller's (main) thread during teardown.
+            teardownScope.launch {
+                runCatching { bridgeToClose.disconnect() }
+                runCatching { bridgeToClose.close() }
+            }
+        }
         lifecycleObservers.keys.toList().forEach(::unbindLifecycle)
         _connection.value = CoreConnectionState.DISCONNECTED
         scope.cancel()

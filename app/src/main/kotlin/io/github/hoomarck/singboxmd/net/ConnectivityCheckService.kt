@@ -15,6 +15,7 @@ import okhttp3.Callback
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Proxy
@@ -186,10 +187,7 @@ class ConnectivityCheckService(
         val response = client.newCall(newRequest(url)).await()
         response.use { result ->
             if (result.code !in 200..299) return ""
-            val body = result.body ?: return ""
-            return body.byteStream().use { stream ->
-                stream.readBytes().toString(StandardCharsets.UTF_8)
-            }
+            return readResponseTextBounded(result)
         }
     }
 
@@ -220,6 +218,7 @@ class ConnectivityCheckService(
     companion object {
         private const val RUNNING_CONFIG_FILE = "running_config.json"
         private const val USER_AGENT = "curl/8.5.0"
+        internal const val MAX_RESPONSE_BYTES: Int = 64 * 1024
         private const val PORT_PROBE_TIMEOUT_MS = 700
         private const val CONNECT_TIMEOUT_SECONDS = 3L
         private const val CALL_TIMEOUT_SECONDS = 4L
@@ -288,5 +287,30 @@ class ConnectivityCheckService(
                 runCatching { socket.close() }
             }
         }
+    }
+}
+
+/** Reads an exit-IP/GeoIP response only up to a bounded size; never buffers unbounded input. */
+internal fun readResponseTextBounded(
+    response: Response,
+    limit: Int = ConnectivityCheckService.MAX_RESPONSE_BYTES,
+): String {
+    val declared = response.header("Content-Length")?.trim()?.toLongOrNull()
+    if (declared != null && declared > limit.toLong()) {
+        throw IOException("连通性检测响应超过 $limit 字节上限")
+    }
+    val body = response.body ?: return ""
+    return body.byteStream().use { stream ->
+        val out = ByteArrayOutputStream(minOf(limit, 8192).coerceAtLeast(0))
+        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+        var total = 0L
+        while (true) {
+            val read = stream.read(buffer)
+            if (read < 0) break
+            total += read
+            if (total > limit.toLong()) throw IOException("连通性检测响应超过 $limit 字节上限")
+            out.write(buffer, 0, read)
+        }
+        out.toByteArray().toString(StandardCharsets.UTF_8)
     }
 }

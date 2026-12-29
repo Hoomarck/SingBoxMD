@@ -13,6 +13,9 @@ interface CommandBridge : AutoCloseable {
     fun closeConnection(connectionId: String)
     fun closeConnections()
     fun clearLogs()
+
+    /** Enables or disables snapshot mapping for the Connections screen. */
+    fun setConnectionsObserved(observed: Boolean) {}
 }
 
 fun interface CommandBridgeFactory {

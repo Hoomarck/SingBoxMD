@@ -33,22 +33,31 @@ class NativeLibboxCommandBridge(
 ) : CommandBridge {
     private val nativeConnections = LibboxConnections()
 
+    // Incremental events are always applied to the native table; expensive
+    // active-state filtering/snapshot conversion only runs while observed.
+    @Volatile
+    private var connectionsObserved = false
+
     private val clientHandler = object : CommandClientHandler {
         override fun connected() = handler.onConnected()
 
-        override fun disconnected(message: String) = handler.onDisconnected(message ?: "")
+        // gomobile Java stubs expose every Go string/interface argument as a
+        // platform type that may be null at runtime. Keep nullable parameters so
+        // the compiler never inserts a non-null check at the JNI boundary.
+        override fun disconnected(message: String?) = handler.onDisconnected(message ?: "")
 
         override fun clearLogs() = handler.onClearLogs()
 
         override fun setDefaultLogLevel(level: Int) = handler.onDefaultLogLevel(level)
 
-        override fun initializeClashMode(modeList: StringIterator, currentMode: String) {
+        override fun initializeClashMode(modeList: StringIterator?, currentMode: String?) {
             handler.onClashModesInitialized(modeList.readStrings(), currentMode ?: "")
         }
 
-        override fun updateClashMode(newMode: String) = handler.onClashModeUpdated(newMode ?: "")
+        override fun updateClashMode(newMode: String?) = handler.onClashModeUpdated(newMode ?: "")
 
-        override fun writeGroups(message: OutboundGroupIterator) {
+        override fun writeGroups(message: OutboundGroupIterator?) {
+            if (message == null) return
             val groups = ArrayList<OutboundGroupSnapshot>()
             while (message.hasNext()) {
                 val group = message.next()
@@ -57,11 +66,13 @@ class NativeLibboxCommandBridge(
             handler.onGroups(groups)
         }
 
-        override fun writeOutbounds(message: OutboundGroupItemIterator) {
+        override fun writeOutbounds(message: OutboundGroupItemIterator?) {
+            if (message == null) return
             handler.onOutbounds(message.readItems())
         }
 
-        override fun writeLogs(message: LogIterator) {
+        override fun writeLogs(message: LogIterator?) {
+            if (message == null) return
             val entries = ArrayList<LogEntrySnapshot>()
             while (message.hasNext()) {
                 val entry = message.next()
@@ -70,7 +81,8 @@ class NativeLibboxCommandBridge(
             handler.onLogs(entries)
         }
 
-        override fun writeStatus(message: StatusMessage) {
+        override fun writeStatus(message: StatusMessage?) {
+            if (message == null) return
             handler.onStatus(
                 CoreStatusSnapshot(
                     memoryBytes = message.memory,
@@ -86,17 +98,14 @@ class NativeLibboxCommandBridge(
             )
         }
 
-        override fun writeConnectionEvents(events: ConnectionEvents) {
+        override fun writeConnectionEvents(events: ConnectionEvents?) {
+            if (events == null) return
             val snapshots = synchronized(nativeConnections) {
                 nativeConnections.applyEvents(events)
-                nativeConnections.filterState(Libbox.ConnectionStateActive.toInt())
-                nativeConnections.sortByDate()
-                val iterator: ConnectionIterator = nativeConnections.iterator()
-                val list = ArrayList<ConnectionSnapshot>()
-                while (iterator.hasNext()) list.add(iterator.next().toSnapshot())
-                list
+                if (!connectionsObserved) return@synchronized null
+                snapshotActiveConnectionsLocked()
             }
-            handler.onConnections(snapshots)
+            if (snapshots != null) handler.onConnections(snapshots)
         }
     }
 
@@ -129,6 +138,22 @@ class NativeLibboxCommandBridge(
     override fun closeConnections() = client.closeConnections()
 
     override fun clearLogs() = client.clearLogs()
+
+    override fun setConnectionsObserved(observed: Boolean) {
+        connectionsObserved = observed
+        if (!observed) return
+        val snapshots = synchronized(nativeConnections) { snapshotActiveConnectionsLocked() }
+        handler.onConnections(snapshots)
+    }
+
+    private fun snapshotActiveConnectionsLocked(): List<ConnectionSnapshot> {
+        nativeConnections.filterState(Libbox.ConnectionStateActive.toInt())
+        nativeConnections.sortByDate()
+        val iterator: ConnectionIterator = nativeConnections.iterator()
+        val list = ArrayList<ConnectionSnapshot>()
+        while (iterator.hasNext()) list.add(iterator.next().toSnapshot())
+        return list
+    }
 
     override fun close() {
         runCatching { client.disconnect() }

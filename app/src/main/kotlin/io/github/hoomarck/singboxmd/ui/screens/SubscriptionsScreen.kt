@@ -61,20 +61,7 @@ import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.Delete
-import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material.icons.rounded.FileDownload
-import androidx.compose.material.icons.rounded.KeyboardArrowDown
-import androidx.compose.material.icons.rounded.MoreVert
-import androidx.compose.material.icons.rounded.QrCode2
-import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Share
-import androidx.compose.material.icons.rounded.Speed
-import androidx.compose.material.icons.rounded.UnfoldLess
-import androidx.compose.material.icons.rounded.UnfoldMore
+import androidx.annotation.DrawableRes
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -102,13 +89,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -467,11 +454,13 @@ fun SubscriptionsScreen(
                                 modifier = Modifier.size(48.dp),
                             ) {
                                 Icon(
-                                    imageVector = if (allGroupsExpanded) {
-                                        Icons.Rounded.UnfoldLess
-                                    } else {
-                                        Icons.Rounded.UnfoldMore
-                                    },
+                                    painter = painterResource(
+                                        if (allGroupsExpanded) {
+                                            R.drawable.ic_unfold_less
+                                        } else {
+                                            R.drawable.ic_unfold_more
+                                        },
+                                    ),
                                     contentDescription = stringResource(
                                         if (allGroupsExpanded) {
                                             R.string.groups_collapse_all
@@ -530,7 +519,7 @@ fun SubscriptionsScreen(
                 contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.Add,
+                    painter = painterResource(R.drawable.ic_add),
                     contentDescription = stringResource(R.string.import_subscription),
                     modifier = Modifier.size(28.dp),
                 )
@@ -682,7 +671,7 @@ private fun subscriptionMicro(profile: ProfileItem?): String {
 
         expiry != null -> expiry
         profile.parsedTrafficHint.isNotBlank() -> profile.parsedTrafficHint
-        else -> stringResource(R.string.node_count_value, profile.nodeCount)
+        else -> pluralStringResource(R.plurals.node_count_value, profile.nodeCount, profile.nodeCount)
     }
 }
 
@@ -767,7 +756,7 @@ private fun SubscriptionSwitcher(
                     }
                     Spacer(Modifier.width(Spacing.xs))
                     Icon(
-                        imageVector = Icons.Rounded.KeyboardArrowDown,
+                        painter = painterResource(R.drawable.ic_chevron_down),
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier
@@ -793,7 +782,7 @@ private fun SubscriptionSwitcher(
                         )
                     } else {
                         Icon(
-                            imageVector = Icons.Rounded.Refresh,
+                            painter = painterResource(R.drawable.ic_refresh),
                             contentDescription = stringResource(R.string.action_update_subscription),
                             tint = refreshContentColor,
                             modifier = Modifier.size(24.dp),
@@ -932,7 +921,7 @@ private fun SubscriptionOptionRow(
                     modifier = Modifier.size(48.dp),
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.MoreVert,
+                        painter = painterResource(R.drawable.ic_more_vert),
                         contentDescription = stringResource(R.string.profile_more_actions),
                         tint = contentColor,
                         modifier = Modifier.size(24.dp),
@@ -945,16 +934,16 @@ private fun SubscriptionOptionRow(
                     containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                     tonalElevation = 0.dp,
                 ) {
-                    ProfileMenuItem(Icons.Rounded.Edit, stringResource(R.string.action_edit), enabled) {
+                    ProfileMenuItem(R.drawable.ic_edit, stringResource(R.string.action_edit), enabled) {
                         menuExpanded = false
                         onEdit()
                     }
-                    ProfileMenuItem(Icons.Rounded.Share, stringResource(R.string.profile_action_share), enabled) {
+                    ProfileMenuItem(R.drawable.ic_share, stringResource(R.string.profile_action_share), enabled) {
                         menuExpanded = false
                         onShare()
                     }
                     ProfileMenuItem(
-                        icon = Icons.Rounded.Delete,
+                        icon = R.drawable.ic_delete,
                         label = stringResource(R.string.action_delete),
                         enabled = enabled,
                         destructive = true,
@@ -972,7 +961,7 @@ private fun SubscriptionOptionRow(
 @Composable
 private fun subscriptionSwitchSummary(profile: ProfileItem): String {
     val traffic = remember(profile) { trafficSummary(profile) }
-    val nodes = stringResource(R.string.node_count_value, profile.nodeCount)
+    val nodes = pluralStringResource(R.plurals.node_count_value, profile.nodeCount, profile.nodeCount)
     val remaining = traffic.remainingBytes
     return if (remaining != null) {
         stringResource(R.string.subscription_switch_summary, formatBytes(remaining), nodes)
@@ -1051,7 +1040,7 @@ private fun ProfileCard(
                     contentColor = if (active) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSecondaryContainer,
                 )
                 Text(
-                    text = stringResource(R.string.node_count_value, item.nodeCount),
+                    text = pluralStringResource(R.plurals.node_count_value, item.nodeCount, item.nodeCount),
                     style = MaterialTheme.typography.bodySmall,
                     color = if (active) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -1121,7 +1110,7 @@ private fun ProfileCard(
                         modifier = Modifier.size(48.dp),
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.MoreVert,
+                            painter = painterResource(R.drawable.ic_more_vert),
                             contentDescription = stringResource(R.string.profile_more_actions),
                             tint = if (active) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -1133,19 +1122,19 @@ private fun ProfileCard(
                         containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                         tonalElevation = 0.dp,
                     ) {
-                        ProfileMenuItem(Icons.Rounded.Edit, stringResource(R.string.action_edit), enabled) {
+                        ProfileMenuItem(R.drawable.ic_edit, stringResource(R.string.action_edit), enabled) {
                             menuExpanded = false
                             onEdit()
                         }
-                        ProfileMenuItem(Icons.Rounded.ContentCopy, stringResource(R.string.profile_action_copy), enabled) {
+                        ProfileMenuItem(R.drawable.ic_clipboard, stringResource(R.string.profile_action_copy), enabled) {
                             menuExpanded = false
                             onCopy()
                         }
-                        ProfileMenuItem(Icons.Rounded.FileDownload, stringResource(R.string.profile_action_export), enabled) {
+                        ProfileMenuItem(R.drawable.ic_file_download, stringResource(R.string.profile_action_export), enabled) {
                             menuExpanded = false
                             onExport()
                         }
-                        ProfileMenuItem(Icons.Rounded.QrCode2, stringResource(R.string.profile_action_share_qr), enabled) {
+                        ProfileMenuItem(R.drawable.ic_qr, stringResource(R.string.profile_action_share_qr), enabled) {
                             menuExpanded = false
                             onShareQr()
                         }
@@ -1158,7 +1147,7 @@ private fun ProfileCard(
 
 @Composable
 private fun ProfileMenuItem(
-    icon: ImageVector,
+    @DrawableRes icon: Int,
     label: String,
     enabled: Boolean,
     destructive: Boolean = false,
@@ -1184,7 +1173,7 @@ private fun ProfileMenuItem(
         },
         leadingIcon = {
             Icon(
-                imageVector = icon,
+                painter = painterResource(icon),
                 contentDescription = null,
                 tint = iconColor,
                 modifier = Modifier.size(22.dp),
@@ -1224,17 +1213,17 @@ private fun ProfileShareSheet(
             modifier = Modifier.padding(horizontal = Spacing.xs, vertical = Spacing.xxs),
         )
         ShareOption(
-            icon = Icons.Rounded.ContentCopy,
+            icon = R.drawable.ic_clipboard,
             title = stringResource(R.string.profile_action_copy),
             onClick = onCopy,
         )
         ShareOption(
-            icon = Icons.Rounded.FileDownload,
+            icon = R.drawable.ic_file_download,
             title = stringResource(R.string.profile_action_export),
             onClick = onExport,
         )
         ShareOption(
-            icon = Icons.Rounded.QrCode2,
+            icon = R.drawable.ic_qr,
             title = stringResource(R.string.profile_action_share_qr),
             onClick = onShareQr,
         )
@@ -1243,7 +1232,7 @@ private fun ProfileShareSheet(
 
 @Composable
 private fun ShareOption(
-    icon: ImageVector,
+    @DrawableRes icon: Int,
     title: String,
     onClick: () -> Unit,
 ) {
@@ -1265,7 +1254,7 @@ private fun ShareOption(
         ) {
             Box(contentAlignment = Alignment.Center) {
                 Icon(
-                    imageVector = icon,
+                    painter = painterResource(icon),
                     contentDescription = null,
                     modifier = Modifier.size(20.dp),
                 )
@@ -1359,7 +1348,7 @@ private fun StrategyGroupCard(
         animationSpec = motion.defaultSpatialSpec(),
         label = "strategy-group-arrow",
     )
-    val nodeCountLabel = stringResource(R.string.node_count_value, group.items.size)
+    val nodeCountLabel = pluralStringResource(R.plurals.node_count_value, group.items.size, group.items.size)
     val testLabel = stringResource(R.string.group_test_speed)
     Surface(
         modifier = modifier.fillMaxWidth(),
@@ -1440,7 +1429,7 @@ private fun StrategyGroupCard(
                         )
                     } else {
                         Icon(
-                            imageVector = Icons.Rounded.Speed,
+                            painter = painterResource(R.drawable.ic_speed),
                             contentDescription = testLabel,
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.size(24.dp),
@@ -1448,7 +1437,7 @@ private fun StrategyGroupCard(
                     }
                 }
                 Icon(
-                    imageVector = Icons.Rounded.KeyboardArrowDown,
+                    painter = painterResource(R.drawable.ic_chevron_down),
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier

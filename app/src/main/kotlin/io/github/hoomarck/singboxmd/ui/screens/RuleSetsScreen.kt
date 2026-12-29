@@ -28,6 +28,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -129,7 +130,7 @@ fun RuleSetsScreen(
                         color = MaterialTheme.colorScheme.tertiaryContainer,
                     ) {
                         Text(
-                            text = stringResource(R.string.rules_pending_notice, pending),
+                            text = pluralStringResource(R.plurals.rules_pending_notice, pending, pending),
                             style = MaterialTheme.typography.bodyMedium,
                             modifier = Modifier.padding(Spacing.md),
                         )
@@ -145,7 +146,7 @@ fun RuleSetsScreen(
         item(key = "header") {
             SectionHeader(
                 title = stringResource(R.string.rules_scanned_title),
-                supporting = stringResource(R.string.rules_scanned_count, ruleSets.size),
+                supporting = pluralStringResource(R.plurals.rules_scanned_count, ruleSets.size, ruleSets.size),
             )
         }
         if (ruleSets.isEmpty()) {

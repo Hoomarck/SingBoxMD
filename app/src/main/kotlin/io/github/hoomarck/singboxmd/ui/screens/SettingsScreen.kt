@@ -32,6 +32,7 @@ import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -49,15 +50,19 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
@@ -67,10 +72,12 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -127,7 +134,6 @@ fun SettingsScreen(
     val syncState by controller.syncState.collectAsStateWithLifecycle()
     val dynamicSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
     var customColorDialog by remember { mutableStateOf(false) }
-    var seedBeforeCustom by remember { mutableStateOf(ThemeSeedPreset.PURPLE) }
 
     val appModeSummary = when (android.perAppProxyMode) {
         PerAppProxyMode.ALLOW -> stringResource(R.string.per_app_mode_allow)
@@ -209,8 +215,8 @@ fun SettingsScreen(
                                 customHex = android.customThemeColor,
                                 onSelectSeed = { preset ->
                                     if (preset == ThemeSeedPreset.CUSTOM) {
-                                        seedBeforeCustom = android.themeSeed
-                                        controller.setThemeSeed(ThemeSeedPreset.CUSTOM)
+                                        // Opening the editor is side-effect free; the
+                                        // seed only changes after explicit confirmation.
                                         customColorDialog = true
                                     } else {
                                         controller.setThemeSeed(preset)
@@ -235,10 +241,7 @@ fun SettingsScreen(
                         controller.setThemeSeed(ThemeSeedPreset.CUSTOM)
                         customColorDialog = false
                     },
-                    onCancel = {
-                        controller.setThemeSeed(seedBeforeCustom)
-                        customColorDialog = false
-                    },
+                    onCancel = { customColorDialog = false },
                 )
             }
         }
@@ -538,9 +541,9 @@ private fun CustomThemeColorDialog(
     val fallbackColor = parseHexColorOrNull(ThemeSeedPreset.DEFAULT_CUSTOM_HEX) ?: rgbToColor(0, 0, 0)
     val initialColor = parseHexColorOrNull(initialHex) ?: fallbackColor
     val initialRgb = colorToRgb(initialColor)
-    var red by remember { mutableIntStateOf(initialRgb.red) }
-    var green by remember { mutableIntStateOf(initialRgb.green) }
-    var blue by remember { mutableIntStateOf(initialRgb.blue) }
+    var red by rememberSaveable { mutableIntStateOf(initialRgb.red) }
+    var green by rememberSaveable { mutableIntStateOf(initialRgb.green) }
+    var blue by rememberSaveable { mutableIntStateOf(initialRgb.blue) }
     var hexText by rememberSaveable { mutableStateOf(formatHexColor(initialColor)) }
 
     val currentColor = rgbToColor(red, green, blue)
@@ -795,12 +798,6 @@ fun AdvancedSettingsScreen(
                         }
                         AppDivider(modifier = Modifier.padding(horizontal = Spacing.md))
                         SettingSwitchRow(
-                            title = stringResource(R.string.settings_auto_route_title),
-                            supporting = stringResource(R.string.settings_auto_route_supporting),
-                            checked = android.tunAutoRoute,
-                            onCheckedChange = controller::setTunAutoRoute,
-                        )
-                        SettingSwitchRow(
                             title = stringResource(R.string.settings_strict_route_title),
                             supporting = stringResource(R.string.settings_strict_route_supporting),
                             checked = android.tunStrictRoute,
@@ -874,9 +871,39 @@ fun NumberSettingField(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
 ) {
-    var text by remember(value) { mutableStateOf(value.toString()) }
+    var text by rememberSaveable { mutableStateOf(value.toString()) }
+    var focused by remember { mutableStateOf(false) }
+    // Last numeric value handed to onCommit during this composition lifetime;
+    // prevents a Done-triggered commit and the following focus-loss from firing twice.
+    var lastSubmitted by remember { mutableIntStateOf(value) }
     val parsed = text.toIntOrNull()
     val valid = parsed != null && parsed in range
+    val focusManager = LocalFocusManager.current
+    val currentText by rememberUpdatedState(text)
+    val currentValue by rememberUpdatedState(value)
+    val currentRange by rememberUpdatedState(range)
+    val currentOnCommit by rememberUpdatedState(onCommit)
+    val submitIfChanged: () -> Unit = {
+        val number = currentText.toIntOrNull()
+        if (number != null && number in currentRange && number != currentValue && number != lastSubmitted) {
+            lastSubmitted = number
+            currentOnCommit(number)
+        }
+    }
+    // External value changes flow into the field only while it is not being edited.
+    LaunchedEffect(value) {
+        lastSubmitted = value
+        if (!focused) text = value.toString()
+    }
+    // Leaving the screen (or a config-change disposal) still commits a valid draft once.
+    DisposableEffect(Unit) {
+        onDispose {
+            val number = currentText.toIntOrNull()
+            if (number != null && number in currentRange && number != currentValue && number != lastSubmitted) {
+                currentOnCommit(number)
+            }
+        }
+    }
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -905,17 +932,40 @@ fun NumberSettingField(
         OutlinedTextField(
             value = text,
             onValueChange = { raw ->
-                val digits = raw.filter { it.isDigit() }.take(5)
-                text = digits
-                val number = digits.toIntOrNull()
-                if (number != null && number in range) onCommit(number)
+                // Edit locally only; persistence happens on Done, focus loss or disposal.
+                text = raw.filter { it.isDigit() }.take(5)
             },
-            modifier = Modifier.width(144.dp),
+            modifier = Modifier
+                .width(144.dp)
+                .onFocusChanged { state ->
+                    val wasFocused = focused
+                    focused = state.isFocused
+                    if (wasFocused && !state.isFocused) {
+                        val number = currentText.toIntOrNull()
+                        if (number != null && number in currentRange) {
+                            if (number == currentValue) {
+                                text = currentValue.toString()
+                            } else if (number != lastSubmitted) {
+                                lastSubmitted = number
+                                currentOnCommit(number)
+                            }
+                        }
+                    }
+                },
             enabled = enabled,
             singleLine = true,
             isError = text.isNotEmpty() && !valid,
             textStyle = MaterialTheme.typography.bodyLarge.copy(textAlign = TextAlign.Center),
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            keyboardOptions = KeyboardOptions(
+                keyboardType = KeyboardType.Number,
+                imeAction = ImeAction.Done,
+            ),
+            keyboardActions = KeyboardActions(
+                onDone = {
+                    submitIfChanged()
+                    focusManager.clearFocus()
+                },
+            ),
             supportingText = if (text.isNotEmpty() && !valid) {
                 {
                     Text(

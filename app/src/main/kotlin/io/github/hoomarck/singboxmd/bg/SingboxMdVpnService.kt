@@ -30,6 +30,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Dedicated :bg-process VpnService. This class and its bg collaborators never
@@ -44,6 +45,11 @@ class SingboxMdVpnService : VpnService(), CommandServerHandler {
     private val workMutex = Mutex()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val processMarker by lazy { CoreProcessMarker(filesDir.toPath()) }
+
+    // Every START/RELOAD/STOP gets a monotonically increasing generation.
+    // A cleanup task may touch the foreground notification / stopSelf only if
+    // its generation is still the newest command.
+    private val commandGeneration = AtomicLong(0L)
 
     private lateinit var monitor: DefaultInterfaceMonitor
     private lateinit var platform: PlatformInterfaceImpl
@@ -80,39 +86,57 @@ class SingboxMdVpnService : VpnService(), CommandServerHandler {
             // Never auto-reconnect after an abnormal system restart with no
             // explicit START/RELOAD/STOP action from the user or app.
             Log.w(TAG, "Ignoring service start without an explicit action")
-            stopSelf()
+            stopSelf(startId)
             return START_NOT_STICKY
         }
         when (action) {
-            ACTION_STOP -> enqueueStop()
-            ACTION_RELOAD -> {
-                notification.showStarting()
-                enqueueStartOrReload(reload = true)
+            ACTION_STOP -> {
+                val generation = commandGeneration.incrementAndGet()
+                enqueueStop(generation, startId)
             }
-
-            else -> {
+            ACTION_RELOAD -> {
+                val generation = commandGeneration.incrementAndGet()
+                // Must be synchronous on the main thread for every START/RELOAD
+                // so startForegroundService always gets its startForeground call.
                 notification.showStarting()
-                enqueueStartOrReload(reload = false)
+                enqueueStartOrReload(reload = true, generation = generation, startId = startId)
+            }
+            else -> {
+                val generation = commandGeneration.incrementAndGet()
+                notification.showStarting()
+                enqueueStartOrReload(reload = false, generation = generation, startId = startId)
             }
         }
         return START_NOT_STICKY
     }
 
-    private fun enqueueStartOrReload(reload: Boolean) {
+    private fun enqueueStartOrReload(reload: Boolean, generation: Long, startId: Int?) {
         workerScope.launch {
             workMutex.withLock {
                 if (destroyed) return@withLock
+                if (!VpnCommandPolicy.shouldRunStart(commandGeneration.get(), generation)) {
+                    Log.i(TAG, "Skipping superseded start/reload generation=$generation current=${commandGeneration.get()}")
+                    return@withLock
+                }
                 try {
                     startOrReloadLocked(reload)
                 } catch (error: Throwable) {
                     val failure = error.message?.takeIf { it.isNotBlank() } ?: error.javaClass.simpleName
+                    val current = VpnCommandPolicy.isCurrent(commandGeneration.get(), generation)
                     if (!destroyed) {
-                        Log.e(TAG, "Unable to start/reload sing-box core", error)
-                        // Keep the detailed reason available to the main process UI.
-                        processMarker.recordFailure(failure)
-                        notification.showFailed(failure)
+                        Log.e(TAG, "Unable to start/reload sing-box core (generation=$generation current=$current)", error)
+                        if (current) {
+                            // Keep the detailed reason available to the main process UI.
+                            processMarker.recordFailure(failure)
+                            notification.showFailed(failure)
+                        }
                     }
-                    cleanupLocked(stopService = !destroyed, clearFailure = destroyed)
+                    cleanupLocked(
+                        stopService = !destroyed && current,
+                        clearFailure = destroyed,
+                        stopForeground = current,
+                        startId = startId,
+                    )
                 } finally {
                     if (destroyed) cleanupLocked(stopService = false)
                 }
@@ -153,15 +177,30 @@ class SingboxMdVpnService : VpnService(), CommandServerHandler {
         notification.startRateObservation()
     }
 
-    private fun enqueueStop() {
+    private fun enqueueStop(generation: Long, startId: Int?) {
         workerScope.launch {
             workMutex.withLock {
-                if (!destroyed) cleanupLocked(stopService = true, clearFailure = true)
+                if (destroyed) return@withLock
+                val decision = VpnCommandPolicy.decideStop(commandGeneration.get(), generation)
+                if (!decision.stopForeground) {
+                    Log.i(TAG, "Superseded stop generation=$generation; preserving foreground notification/service")
+                }
+                cleanupLocked(
+                    stopService = decision.stopService,
+                    clearFailure = true,
+                    stopForeground = decision.stopForeground,
+                    startId = startId,
+                )
             }
         }
     }
 
-    private fun cleanupLocked(stopService: Boolean, clearFailure: Boolean = false) {
+    private fun cleanupLocked(
+        stopService: Boolean,
+        clearFailure: Boolean = false,
+        stopForeground: Boolean = true,
+        startId: Int? = null,
+    ) {
         coreStarted = false
         if (clearFailure) processMarker.clearFailure()
         processMarker.clear()
@@ -171,10 +210,18 @@ class SingboxMdVpnService : VpnService(), CommandServerHandler {
             runCatching { server.closeService() }
             runCatching { server.close() }
         }
-        notification.close()
+        notification.close(stopForeground = stopForeground)
         if (destroyed) runCatching { monitor.close() } else monitor.stop()
         closeTun()
-        if (stopService) stopSelf()
+        if (stopService) {
+            if (startId != null) {
+                if (!stopSelfResult(startId)) {
+                    Log.i(TAG, "stopSelfResult($startId) ignored because a newer startId exists")
+                }
+            } else {
+                stopSelf()
+            }
+        }
         requestTileRefresh()
     }
 
@@ -215,13 +262,14 @@ class SingboxMdVpnService : VpnService(), CommandServerHandler {
 
     override fun onRevoke() {
         Log.i(TAG, "VPN permission revoked by system or another VPN")
+        val generation = commandGeneration.incrementAndGet()
         // The system may kill :bg immediately after onRevoke(); clear the
         // liveness hint and TUN synchronously before queuing worker cleanup.
         coreStarted = false
         processMarker.clear()
         closeTun()
         requestTileRefresh()
-        enqueueStop()
+        enqueueStop(generation, startId = null)
         super.onRevoke()
     }
 
@@ -242,7 +290,10 @@ class SingboxMdVpnService : VpnService(), CommandServerHandler {
                 }
             }
         }.getOrNull() == true
-        if (cleaned) runCatching { monitor.close() }
+        if (!cleaned) Log.w(TAG, "Timed out waiting for worker cleanup during onDestroy")
+        runCatching { notification.close() }
+        runCatching { platform.close() }
+        runCatching { monitor.close() }
         workerExecutor.shutdown()
         super.onDestroy()
     }
@@ -258,13 +309,17 @@ class SingboxMdVpnService : VpnService(), CommandServerHandler {
 
     override fun serviceReload() {
         mainHandler.post {
+            val generation = commandGeneration.incrementAndGet()
             notification.showStarting()
-            enqueueStartOrReload(reload = true)
+            enqueueStartOrReload(reload = true, generation = generation, startId = null)
         }
     }
 
     override fun serviceStop() {
-        mainHandler.post { enqueueStop() }
+        mainHandler.post {
+            val generation = commandGeneration.incrementAndGet()
+            enqueueStop(generation, startId = null)
+        }
     }
 
     override fun setSystemProxyEnabled(enabled: Boolean) {
@@ -299,5 +354,26 @@ class SingboxMdVpnService : VpnService(), CommandServerHandler {
             val intent = Intent(context.applicationContext, SingboxMdVpnService::class.java).setAction(ACTION_RELOAD)
             context.applicationContext.startService(intent)
         }
+    }
+}
+
+/** Pure generation decisions for the :bg command state machine (unit-testable). */
+internal data class VpnStopDecision(
+    val stopForeground: Boolean,
+    val stopService: Boolean,
+)
+
+internal object VpnCommandPolicy {
+    fun isCurrent(currentGeneration: Long, commandGeneration: Long): Boolean =
+        currentGeneration == commandGeneration
+
+    /** A queued START/RELOAD is ignored once a newer command has been accepted. */
+    fun shouldRunStart(currentGeneration: Long, commandGeneration: Long): Boolean =
+        isCurrent(currentGeneration, commandGeneration)
+
+    /** Only the newest STOP may remove the foreground notification and stop the service. */
+    fun decideStop(currentGeneration: Long, commandGeneration: Long): VpnStopDecision {
+        val current = isCurrent(currentGeneration, commandGeneration)
+        return VpnStopDecision(stopForeground = current, stopService = current)
     }
 }

@@ -12,6 +12,8 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 class LibboxClientTest {
@@ -413,6 +415,126 @@ class LibboxClientTest {
         assertFalse(LibboxClient.isTransientIpcCancelation("没有可用的订阅配置，请先导入订阅或 config.json"))
     }
 
+    @Test
+    fun commandSuccess_onlyClearsCommandErrors_andKeepsExternalCoreErrorsVisible() {
+        val filesDir = temporaryFolder.newFolder("command-error-scope").toPath()
+        val runtime = FakeRuntimeBridge()
+        val factory = FakeBridgeFactory()
+        val client = LibboxClient(
+            filesDir = filesDir,
+            runtimeBridge = runtime,
+            commandFactory = factory,
+            reconnectDelaysMs = listOf(20L),
+            statusIntervalNanos = 1_000_000_000L,
+            logCapacity = 4,
+        )
+        try {
+            client.connect()
+            await { factory.bridges.size == 1 && client.connection.value == CoreConnectionState.CONNECTED }
+            val bridge = factory.bridges.first()
+
+            // A core/VPN error published outside launchCommand must survive a successful command.
+            client.reportExternalError("VpnService.Builder.establish() returned null")
+            client.clearLogs()
+            await { bridge.clearLogsCount.get() == 1 }
+            Thread.sleep(80L)
+            assertEquals(
+                "successful command must not clear an external core error",
+                "VpnService.Builder.establish() returned null",
+                client.lastError.value,
+            )
+
+            // Command failures are still surfaced...
+            bridge.clearLogsFailure = IllegalStateException("bridge busy")
+            client.clearLogs()
+            await { client.lastError.value == "clearLogs: bridge busy" }
+
+            // ...and a later successful command clears that command error only.
+            bridge.clearLogsFailure = null
+            client.clearLogs()
+            await { bridge.clearLogsCount.get() == 2 && client.lastError.value == null }
+
+            // External errors remain protected after any number of successful commands.
+            client.reportExternalError("reload failed in :bg")
+            client.urlTest("节点选择")
+            await { "节点选择" in bridge.urlTests }
+            Thread.sleep(80L)
+            assertEquals("reload failed in :bg", client.lastError.value)
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
+    fun connectionsObservation_defaultsOff_propagatesToggle_andResyncsAfterReconnect() {
+        val filesDir = temporaryFolder.newFolder("connections-observed").toPath()
+        val factory = FakeBridgeFactory()
+        val client = LibboxClient(
+            filesDir = filesDir,
+            runtimeBridge = FakeRuntimeBridge(),
+            commandFactory = factory,
+            reconnectDelaysMs = listOf(20L),
+            statusIntervalNanos = 1_000_000_000L,
+            logCapacity = 4,
+        )
+        try {
+            client.connect()
+            await { factory.bridges.size == 1 && client.connection.value == CoreConnectionState.CONNECTED }
+            val first = factory.bridges.first()
+            await { first.observedStates.isNotEmpty() }
+            assertEquals("connections should default to unobserved", false, first.observedStates.last())
+
+            client.setConnectionsObserved(true)
+            await { first.observedStates.lastOrNull() == true }
+
+            first.simulateDisconnect("socket closed")
+            await { factory.bridges.size >= 2 && client.connection.value == CoreConnectionState.CONNECTED }
+            val second = factory.bridges.last()
+            await { second.observedStates.lastOrNull() == true }
+
+            client.setConnectionsObserved(false)
+            await { second.observedStates.lastOrNull() == false }
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
+    fun close_doesNotRunNativeBridgeTeardownOnCallerThread() {
+        val filesDir = temporaryFolder.newFolder("close-off-main").toPath()
+        val runtime = FakeRuntimeBridge()
+        val factory = FakeBridgeFactory()
+        val client = LibboxClient(
+            filesDir = filesDir,
+            runtimeBridge = runtime,
+            commandFactory = factory,
+            reconnectDelaysMs = listOf(20L),
+            statusIntervalNanos = 1_000_000_000L,
+            logCapacity = 4,
+        )
+        client.connect()
+        await { factory.bridges.size == 1 && client.connection.value == CoreConnectionState.CONNECTED }
+        val bridge = factory.bridges.first()
+        val caller = Thread.currentThread()
+        val gate = CountDownLatch(1)
+        bridge.disconnectGate = gate
+        try {
+            val startedAt = System.nanoTime()
+            client.close()
+            val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000L
+            assertTrue("close() must not wait for bridge.disconnect(); took ${elapsedMs}ms", elapsedMs < 1_000L)
+            await { bridge.disconnectThreads.isNotEmpty() }
+            assertTrue(
+                "bridge.disconnect() must run off the calling thread",
+                bridge.disconnectThreads.none { it === caller },
+            )
+        } finally {
+            gate.countDown()
+        }
+        assertEquals(CoreConnectionState.DISCONNECTED, client.connection.value)
+        await { bridge.disconnectCount.get() >= 1 }
+    }
+
     private fun await(timeoutMs: Long = 4_000L, condition: () -> Boolean) {
         val deadline = System.nanoTime() + timeoutMs * 1_000_000L
         while (!condition()) {
@@ -470,12 +592,23 @@ class LibboxClientTest {
         val clashModes = CopyOnWriteArrayList<String>()
         val urlTests = CopyOnWriteArrayList<String>()
         val closedConnections = CopyOnWriteArrayList<String>()
+        val disconnectThreads = CopyOnWriteArrayList<Thread>()
+        val closeThreads = CopyOnWriteArrayList<Thread>()
+        val observedStates = CopyOnWriteArrayList<Boolean>()
+
+        @Volatile
+        var clearLogsFailure: Throwable? = null
+
+        @Volatile
+        var disconnectGate: CountDownLatch? = null
 
         override fun connect() {
             if (notifyConnectedOnConnect) handler.onConnected()
         }
 
         override fun disconnect() {
+            disconnectThreads.add(Thread.currentThread())
+            disconnectGate?.await(2, TimeUnit.SECONDS)
             disconnectCount.incrementAndGet()
         }
 
@@ -500,10 +633,17 @@ class LibboxClientTest {
         }
 
         override fun clearLogs() {
+            clearLogsFailure?.let { throw it }
             clearLogsCount.incrementAndGet()
         }
 
-        override fun close() = Unit
+        override fun setConnectionsObserved(observed: Boolean) {
+            observedStates.add(observed)
+        }
+
+        override fun close() {
+            closeThreads.add(Thread.currentThread())
+        }
 
         fun simulateDisconnect(reason: String) {
             handler.onDisconnected(reason)

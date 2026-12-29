@@ -284,6 +284,11 @@ class PlatformInterfaceImpl(
         Log.d(TAG, "Registered VPN interface: $name")
     }
 
+    /** Releases the shared DNS query pool; called from SingboxMdVpnService.onDestroy. */
+    fun close() {
+        dnsTransport.close()
+    }
+
     override fun localDNSTransport(): LocalDNSTransport = dnsTransport
 
     override fun readWIFIState(): WIFIState {

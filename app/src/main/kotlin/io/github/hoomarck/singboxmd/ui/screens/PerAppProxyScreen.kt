@@ -40,12 +40,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.SettingsApplications
-import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -85,10 +79,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -168,8 +162,9 @@ fun PerAppProxyScreen(
         if (PerAppPermissionPolicy.shouldAutoRequest(permissionSupported, permissionGranted, autoRequested)) {
             autoRequested = true
             permissionLauncher.launch(PerAppPermissionPolicy.INSTALLED_APPS_PERMISSION)
-        } else if (permissionGranted) {
-            controller.loadInstalledApps()
+        } else {
+            // The picker is the only screen that needs the full installed-app list.
+            controller.ensureInstalledAppsLoaded()
         }
     }
 
@@ -328,7 +323,7 @@ fun PerAppProxyScreen(
                                 },
                             ) {
                                 Icon(
-                                    imageVector = Icons.Rounded.Search,
+                                    painter = painterResource(R.drawable.ic_search),
                                     contentDescription = stringResource(R.string.per_app_action_search),
                                 )
                             }
@@ -337,7 +332,7 @@ fun PerAppProxyScreen(
                                 onCheckedChange = { includeSystem = it },
                             ) {
                                 Icon(
-                                    imageVector = Icons.Rounded.SettingsApplications,
+                                    painter = painterResource(R.drawable.ic_settings_applications),
                                     contentDescription = stringResource(R.string.per_app_show_system),
                                 )
                             }
@@ -548,7 +543,7 @@ private fun PerAppSaveAction(
                     )
                 } else {
                     Icon(
-                        imageVector = Icons.Rounded.Check,
+                        painter = painterResource(R.drawable.ic_check),
                         contentDescription = stringResource(R.string.per_app_action_save),
                         modifier = Modifier.size(20.dp),
                     )
@@ -566,7 +561,7 @@ private fun PerAppSaveAction(
                 modifier = Modifier.size(48.dp),
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.Check,
+                    painter = painterResource(R.drawable.ic_check),
                     contentDescription = stringResource(R.string.per_app_action_save),
                     tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.42f),
                 )
@@ -648,7 +643,7 @@ private fun PerAppModeMenuButton(
     Box {
         IconButton(onClick = { onExpandedChange(true) }) {
             Icon(
-                imageVector = Icons.Rounded.SwapHoriz,
+                painter = painterResource(R.drawable.ic_swap_horiz),
                 contentDescription = stringResource(R.string.per_app_mode_menu_desc),
                 tint = if (draftMode == PerAppProxyMode.OFF) {
                     MaterialTheme.colorScheme.onSurfaceVariant
@@ -679,7 +674,7 @@ private fun PerAppModeMenuButton(
                     leadingIcon = {
                         if (selected) {
                             Icon(
-                                imageVector = Icons.Rounded.Check,
+                                painter = painterResource(R.drawable.ic_check),
                                 contentDescription = null,
                                 tint = MaterialTheme.colorScheme.primary,
                             )
@@ -757,7 +752,7 @@ private fun PerAppControlsHeader(
         )
         SettingSwitchRow(
             title = stringResource(R.string.per_app_show_system),
-            supporting = stringResource(R.string.per_app_selected_count, selectedCount),
+            supporting = pluralStringResource(R.plurals.per_app_selected_count, selectedCount, selectedCount),
             checked = includeSystem,
             onCheckedChange = onIncludeSystemChange,
             iconRes = R.drawable.ic_apps,
@@ -783,7 +778,7 @@ private fun NoPermissionEmptyState(
         ) {
             Box(contentAlignment = Alignment.Center) {
                 Icon(
-                    imageVector = Icons.Rounded.Lock,
+                    painter = painterResource(R.drawable.ic_lock),
                     contentDescription = null,
                     modifier = Modifier.size(32.dp),
                 )

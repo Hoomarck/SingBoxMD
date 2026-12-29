@@ -238,7 +238,7 @@ fun BackupScreen(
             Spacer(Modifier.height(Spacing.xs))
             Column(verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
                 Button(
-                    onClick = controller::backupNow,
+                    onClick = { controller.backupNow(url, username, password) },
                     enabled = !busy,
                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                 ) {
@@ -322,7 +322,7 @@ fun BackupScreen(
                 Button(
                     onClick = {
                         confirmCloudRestore = false
-                        controller.restoreFromCloud()
+                        controller.restoreFromCloud(url, username, password)
                     },
                 ) { Text(stringResource(R.string.action_restore)) }
             },

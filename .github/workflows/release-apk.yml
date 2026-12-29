@@ -175,6 +175,7 @@ jobs:
             apksigner="$(find "${ANDROID_HOME}/build-tools" -type f -name apksigner | sort -V | tail -n 1)"
             test -x "$apksigner"
             "$apksigner" sign \
+              --v4-signing-enabled false \
               --ks "$keystore" \
               --ks-pass env:ANDROID_KEYSTORE_PASSWORD \
               --ks-key-alias "$ANDROID_KEY_ALIAS" \
@@ -196,7 +197,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: apk-${{ matrix.variant }}
-          path: artifacts/*
+          path: artifacts/*.apk
           if-no-files-found: error
           retention-days: 14
 

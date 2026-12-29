@@ -1,9 +1,11 @@
 package io.github.hoomarck.singboxmd.ui
 
 import android.content.Intent
+import io.github.hoomarck.singboxmd.R
 import io.github.hoomarck.singboxmd.coresync.AndroidSettings
 import io.github.hoomarck.singboxmd.coresync.AndroidSettingsStore
 import io.github.hoomarck.singboxmd.coresync.PerAppProxyMode
+import io.github.hoomarck.singboxmd.coresync.ProfileManager
 import io.github.hoomarck.singboxmd.coresync.ThemeSeedPreset
 import io.github.hoomarck.singboxmd.ipc.BoxRuntimeBridge
 import io.github.hoomarck.singboxmd.ipc.CommandBridge
@@ -28,7 +30,14 @@ import io.github.hoomarck.singboxmd.net.ProxyProbeStatus
 import io.github.hoomarck.singboxmd.net.UpdateHttpResponse
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -36,12 +45,15 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayOutputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 class AppControllerTest {
     @get:Rule
@@ -825,6 +837,426 @@ class AppControllerTest {
         }
     }
 
+    @Test
+    fun importSubscription_acceptsSingBoxJsonAsLocalProfile_andReportsInvalidInputCorrectly() {
+        val files = temporaryFolder.newFolder("import-json-profile").toPath()
+        val controller = newController(
+            files,
+            CoreProcessMarker(files, FakeProbe(liveBg)),
+            newClient(files, FakeBridgeFactory()),
+        )
+        val notices = CopyOnWriteArrayList<UiNotice>()
+        val collectorScope = CoroutineScope(Dispatchers.IO)
+        val collector = collectorScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            controller.notices.collect { notices.add(it) }
+        }
+        try {
+            val body = """{"outbounds":[{"type":"socks","tag":"本地 HTTP 节点","server":"127.0.0.1","server_port":1080}]}"""
+            controller.importSubscription(body)
+            await { notices.any { it.messageRes == R.string.notice_profile_imported } }
+            val importedNotice = notices.first { it.messageRes == R.string.notice_profile_imported }
+            val importedName = importedNotice.args.single() as String
+            val imported = controller.profiles.value.single { it.name == importedName }
+            assertFalse("pasted JSON must be stored as a local profile", imported.isRemote)
+            assertEquals("", imported.url)
+            assertEquals(1, imported.nodeCount)
+            val reloaded = ProfileManager(files).also { it.load() }
+            assertEquals(imported, reloaded.findById(imported.id))
+            assertEquals(body, reloaded.readProfileConfig(imported))
+            assertTrue(controller.activeProfileId.value.isNotEmpty())
+
+            // Starts with '{' but is malformed: import failure, never a URL error.
+            notices.clear()
+            controller.importSubscription("{ \"outbounds\": [ broken")
+            await { notices.any { it.messageRes == R.string.notice_profile_import_failed } }
+            val failed = notices.first { it.messageRes == R.string.notice_profile_import_failed }
+            assertFalse("parser detail should be surfaced", failed.detail.isNullOrBlank())
+            assertTrue(notices.none { it.messageRes == R.string.notice_invalid_subscription_url })
+            assertTrue(notices.none { it.messageRes == R.string.notice_profile_imported })
+
+            // Neither a URL nor a JSON object: keep the original invalid-URL notice.
+            notices.clear()
+            controller.importSubscription("definitely not a url or json object")
+            await { notices.any { it.messageRes == R.string.notice_invalid_subscription_url } }
+            assertTrue(notices.none { it.messageRes == R.string.notice_profile_import_failed })
+        } finally {
+            collector.cancel()
+            collectorScope.cancel()
+            controller.close()
+        }
+    }
+
+    @Test
+    fun testGroup_retapCancelsPreviousTimer_andKeepsIndicatorUntilLatestRunExpires() {
+        val files = temporaryFolder.newFolder("test-group-retap").toPath()
+        val controller = newController(
+            files,
+            CoreProcessMarker(files, FakeProbe(liveBg)),
+            newClient(files, FakeBridgeFactory()),
+            testGroupTimeoutMs = 1_500L,
+        )
+        try {
+            controller.testGroup("节点选择")
+            await { "节点选择" in controller.testingGroups.value }
+            Thread.sleep(500L)
+            controller.testGroup("节点选择")
+            // 1.2s after the second tap we are past the first timer's 1.5s
+            // deadline but before the replacement timer's 2.0s deadline.
+            Thread.sleep(1_200L)
+            assertTrue(
+                "a superseded timer must not clear the newer testGroup indicator",
+                "节点选择" in controller.testingGroups.value,
+            )
+            await { "节点选择" !in controller.testingGroups.value }
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test
+    fun sharedHttpClient_isReusedAndReleasedOnlyWhenInternallyOwned() {
+        val files = temporaryFolder.newFolder("shared-http").toPath()
+        val controller = newController(
+            files,
+            CoreProcessMarker(files, FakeProbe(liveBg)),
+            newClient(files, FakeBridgeFactory()),
+        )
+        try {
+            assertNull("controller must not build a client before a network-capable manager is created", controller.sharedHttpClientForTest())
+            controller.importSubscription("""{"outbounds":[]}""")
+            await { controller.isSharedHttpClientInitialized && controller.profiles.value.isNotEmpty() }
+            val owned = controller.sharedHttpClientForTest()!!
+            assertFalse(owned.dispatcher.executorService.isShutdown)
+            controller.close()
+            assertTrue("internally built client must be shut down on close", owned.dispatcher.executorService.isShutdown)
+        } finally {
+            controller.close()
+        }
+
+        val files2 = temporaryFolder.newFolder("injected-http").toPath()
+        val injected = OkHttpClient()
+        val controller2 = AppController(
+            appContext = null,
+            coreDirectory = files2,
+            marker = CoreProcessMarker(files2, FakeProbe(liveBg)),
+            client = newClient(files2, FakeBridgeFactory()),
+            runBackgroundInit = false,
+            updateChecker = AppUpdateChecker(AppUpdateHttpTransport { UpdateHttpResponse(404, "") }),
+            appVersion = "1.0.0",
+            injectedHttpClient = injected,
+        )
+        try {
+            controller2.importSubscription("""{"outbounds":[]}""")
+            await { controller2.isSharedHttpClientInitialized && controller2.profiles.value.isNotEmpty() }
+            assertTrue(controller2.sharedHttpClientForTest() === injected)
+            controller2.close()
+            assertFalse("an injected client stays caller-owned after close", injected.dispatcher.executorService.isShutdown)
+        } finally {
+            controller2.close()
+        }
+    }
+
+    @Test
+    fun onForeground_autoUpdatesDueRemoteProfiles_andSkipsFreshZeroAndFailingItems() {
+        val files = temporaryFolder.newFolder("auto-due-profiles").toPath()
+        val server = TinyHttpServer { method, path ->
+            when {
+                method != "GET" -> httpResponse(405, "")
+                path == "/due" -> httpResponse(200, """{"outbounds":[{"type":"socks","tag":"已更新节点"},{"type":"direct","tag":"direct"}]}""")
+                path == "/due2" -> httpResponse(200, """{"outbounds":[]}""")
+                path == "/fail" -> httpResponse(500, "upstream error")
+                else -> httpResponse(404, "unexpected")
+            }
+        }
+        try {
+            val base = "http://127.0.0.1:${server.port}"
+            val profilesJson = """
+                {"Profiles":[
+                  {"Id":"due","Name":"到期订阅","IsRemote":true,"Url":"$base/due","FileName":"due.json","UpdateIntervalMinutes":60,"LastUpdated":"2020-01-01T00:00:00Z"},
+                  {"Id":"fail","Name":"失败订阅","IsRemote":true,"Url":"$base/fail","FileName":"fail.json","UpdateIntervalMinutes":60,"LastUpdated":"2020-01-01T00:00:00Z"},
+                  {"Id":"due2","Name":"第二个到期","IsRemote":true,"Url":"$base/due2","FileName":"due2.json","UpdateIntervalMinutes":30,"LastUpdated":"2020-01-01T00:00:00Z"},
+                  {"Id":"fresh","Name":"未到期","IsRemote":true,"Url":"$base/fresh","FileName":"fresh.json","UpdateIntervalMinutes":60,"LastUpdated":"2999-01-01T00:00:00Z"},
+                  {"Id":"zero","Name":"手动更新","IsRemote":true,"Url":"$base/zero","FileName":"zero.json","UpdateIntervalMinutes":0,"LastUpdated":"2020-01-01T00:00:00Z"}
+                ]}
+            """.trimIndent()
+            Files.write(files.resolve("profiles.json"), profilesJson.toByteArray(Charsets.UTF_8))
+            Files.createDirectories(files.resolve("profiles"))
+            for (id in listOf("due", "fail", "due2", "fresh", "zero")) {
+                Files.write(files.resolve("profiles/$id.json"), """{"outbounds":[]}""".toByteArray(Charsets.UTF_8))
+            }
+            val controller = newController(files, CoreProcessMarker(files, FakeProbe(liveBg)), newClient(files, FakeBridgeFactory()))
+            try {
+                controller.onForeground()
+                await(timeoutMs = 10_000L) {
+                    val byId = controller.profiles.value.associateBy { it.id }
+                    byId["due"]?.nodeCount == 1 &&
+                        byId["due2"]?.lastUpdated?.let { it != "2020-01-01T00:00:00Z" } == true &&
+                        !controller.profileBusy.value
+                }
+                val byId = controller.profiles.value.associateBy { it.id }
+                val due = byId.getValue("due")
+                assertEquals(1, due.nodeCount)
+                assertTrue("updated profile must get a new lastUpdated", due.lastUpdated != "2020-01-01T00:00:00Z")
+                assertTrue(
+                    String(Files.readAllBytes(files.resolve("profiles/due.json")), Charsets.UTF_8).contains("已更新节点"),
+                )
+                val due2 = byId.getValue("due2")
+                assertEquals(0, due2.nodeCount)
+                assertTrue(due2.lastUpdated != "2020-01-01T00:00:00Z")
+                assertEquals("failed item keeps its previous metadata", "2020-01-01T00:00:00Z", byId.getValue("fail").lastUpdated)
+                assertEquals(
+                    """{"outbounds":[]}""",
+                    String(Files.readAllBytes(files.resolve("profiles/fail.json")), Charsets.UTF_8),
+                )
+                assertEquals("2999-01-01T00:00:00Z", byId.getValue("fresh").lastUpdated)
+                assertEquals("2020-01-01T00:00:00Z", byId.getValue("zero").lastUpdated)
+                val paths = server.requests.toList()
+                assertTrue("due item must be requested: $paths", paths.contains("GET /due"))
+                assertTrue("failure must not block later due items: $paths", paths.contains("GET /due2"))
+                assertTrue("failing due item is attempted: $paths", paths.contains("GET /fail"))
+                assertFalse("not-yet-due item must not be requested: $paths", paths.any { it.contains("/fresh") })
+                assertFalse("interval 0 item must not be requested: $paths", paths.any { it.contains("/zero") })
+            } finally {
+                controller.close()
+            }
+        } finally {
+            server.close()
+        }
+    }
+
+    @Test
+    fun backupAndRestore_withEditedDraft_persistNewEndpointFirstAndUseNewAddress() {
+        val files = temporaryFolder.newFolder("webdav-draft").toPath()
+        val backupServer = TinyHttpServer { method, path ->
+            when (method) {
+                "HEAD" -> httpResponse(404, "")
+                "MKCOL" -> httpResponse(200, "")
+                "PUT" -> httpResponse(201, "", "ETag: \"rev-1\"\r\n")
+                else -> httpResponse(404, "")
+            }
+        }
+        val restoreServer = TinyHttpServer { _, _ -> httpResponse(404, "") }
+        val controller = newController(files, CoreProcessMarker(files, FakeProbe(liveBg)), newClient(files, FakeBridgeFactory()))
+        try {
+            val backupUrl = "http://127.0.0.1:${backupServer.port}/dav-backup"
+            // Deliberately do NOT call saveWebDav first: backupNow must persist the draft.
+            controller.backupNow("  $backupUrl  ", "alice", "draft-secret")
+            await(timeoutMs = 10_000L) {
+                val disk = AndroidSettingsStore(files).load()
+                disk.webDavUrl == backupUrl && disk.webDavUsername == "alice" &&
+                    disk.webDavPassword == "draft-secret" &&
+                    backupServer.requests.any { it.startsWith("PUT ") } && !controller.backupBusy.value
+            }
+            assertEquals(backupUrl, controller.android.value.webDavUrl)
+            assertEquals("alice", controller.android.value.webDavUsername)
+            assertEquals("draft-secret", controller.android.value.webDavPassword)
+            assertTrue(backupServer.requests.any { it == "PUT /dav-backup/singbox-backup-latest.zip" })
+
+            val restoreUrl = "http://127.0.0.1:${restoreServer.port}/dav-restore"
+            controller.restoreFromCloud(" $restoreUrl ", "bob", "draft-secret-2")
+            await(timeoutMs = 10_000L) {
+                val disk = AndroidSettingsStore(files).load()
+                disk.webDavUrl == restoreUrl && disk.webDavUsername == "bob" &&
+                    disk.webDavPassword == "draft-secret-2" &&
+                    restoreServer.requests.any { it.startsWith("GET ") } && !controller.backupBusy.value
+            }
+            assertEquals(restoreUrl, controller.android.value.webDavUrl)
+            assertEquals("bob", controller.android.value.webDavUsername)
+            assertEquals("draft-secret-2", controller.android.value.webDavPassword)
+            assertTrue(
+                "restore must hit the newly typed server: ${restoreServer.requests}",
+                restoreServer.requests.contains("GET /dav-restore/singbox-backup-latest.zip"),
+            )
+        } finally {
+            controller.close()
+            backupServer.close()
+            restoreServer.close()
+        }
+    }
+
+    @Test
+    fun init_doesNotScanInstalledApps_ensureLoadsOnDemandAndIsIdempotent() {
+        val files = temporaryFolder.newFolder("lazy-installed-apps").toPath()
+        val scans = AtomicInteger()
+        val controller = newController(
+            files,
+            CoreProcessMarker(files, FakeProbe(liveBg)),
+            newClient(files, FakeBridgeFactory()),
+            runBackgroundInit = true,
+            installedAppsProvider = {
+                scans.incrementAndGet()
+                listOf(InstalledApp("com.example.one", "示例一", isSystem = false))
+            },
+        )
+        try {
+            Thread.sleep(300L)
+            assertEquals("cold init must not scan installed apps", 0, scans.get())
+            assertTrue(controller.installedApps.value.isEmpty())
+
+            controller.ensureInstalledAppsLoaded()
+            await { controller.installedApps.value.isNotEmpty() && !controller.appsLoading.value }
+            assertEquals(1, scans.get())
+            assertEquals(listOf("com.example.one"), controller.installedApps.value.map { it.packageName })
+
+            controller.ensureInstalledAppsLoaded()
+            Thread.sleep(150L)
+            assertEquals("second ensure must not rescan an already loaded list", 1, scans.get())
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test
+    fun backupConflict_reusesAutoBackupSnapshot_withoutSecondProbeRound() {
+        val files = temporaryFolder.newFolder("webdav-conflict-dedupe").toPath()
+        Files.write(
+            files.resolve("sync_state.json"),
+            """{"lastSyncedEtag":"\"old-etag\"","lastSyncedRevision":3,"lastSyncedSharedHash":"old-hash","lastSyncedAt":"2026-12-20T00:00:00Z"}"""
+                .toByteArray(Charsets.UTF_8),
+        )
+        val manifestJson =
+            """{"schemaVersion":1,"revision":7,"updatedAt":"2026-12-21T09:30:00Z","sourceDevice":"remote-pc","sharedHash":"remote-hash"}"""
+        val zip = zipWithManifest(manifestJson)
+        val headers = "ETag: \"new-etag\"\r\nLast-Modified: Mon, 21 Dec 2026 10:00:00 GMT\r\n"
+        val server = TinyHttpServer { _, _ -> httpResponse(404, "") }
+        server.binaryResponder = { method, path ->
+            when {
+                method == "HEAD" && path == "/dav/singbox-backup-latest.zip" ->
+                    binaryHttpResponse(200, ByteArray(0), headers)
+                method == "GET" && path == "/dav/singbox-backup-latest.zip" ->
+                    binaryHttpResponse(200, zip, headers)
+                else -> httpResponse(404, "").toByteArray(Charsets.UTF_8)
+            }
+        }
+        val controller = newController(files, CoreProcessMarker(files, FakeProbe(liveBg)), newClient(files, FakeBridgeFactory()))
+        try {
+            val url = "http://127.0.0.1:${server.port}/dav"
+            controller.backupNow(url, "alice", "pw")
+            await(timeoutMs = 10_000L) { controller.backupConflict.value != null && !controller.backupBusy.value }
+            val conflict = controller.backupConflict.value!!
+            assertEquals("remote-pc", conflict.remoteSourceDevice)
+            assertEquals("2026-12-21T09:30:00Z", conflict.remoteUpdatedAt)
+            assertEquals("Mon, 21 Dec 2026 10:00:00 GMT", conflict.remoteLastModified)
+            assertEquals(8, conflict.suggestedRevision)
+            val requests = server.requests.toList()
+            assertEquals(
+                "conflict path must reuse autoBackup's probe without a second round",
+                listOf("HEAD /dav/singbox-backup-latest.zip", "GET /dav/singbox-backup-latest.zip"),
+                requests,
+            )
+            assertFalse(requests.any { it.startsWith("PROPFIND") })
+        } finally {
+            controller.close()
+            server.close()
+        }
+    }
+
+    private fun zipWithManifest(manifestJson: String): ByteArray {
+        val out = ByteArrayOutputStream()
+        ZipOutputStream(out, Charsets.UTF_8).use { zip ->
+            zip.putNextEntry(ZipEntry("sync_manifest.json"))
+            zip.write(manifestJson.toByteArray(Charsets.UTF_8))
+            zip.closeEntry()
+        }
+        return out.toByteArray()
+    }
+
+    private fun binaryHttpResponse(code: Int, body: ByteArray, extraHeaders: String = ""): ByteArray {
+        val reason = when (code) {
+            200 -> "OK"
+            201 -> "Created"
+            404 -> "Not Found"
+            else -> "Status"
+        }
+        val head = "HTTP/1.1 $code $reason\r\nContent-Type: application/zip\r\n" +
+            extraHeaders +
+            "Content-Length: ${body.size}\r\nConnection: close\r\n\r\n"
+        return head.toByteArray(Charsets.UTF_8) + body
+    }
+
+    private fun httpResponse(code: Int, body: String, extraHeaders: String = ""): String {
+        val bytes = body.toByteArray(Charsets.UTF_8)
+        val reason = when (code) {
+            200 -> "OK"
+            201 -> "Created"
+            404 -> "Not Found"
+            405 -> "Method Not Allowed"
+            500 -> "Internal Server Error"
+            else -> "Status"
+        }
+        return "HTTP/1.1 $code $reason\r\nContent-Type: application/json; charset=utf-8\r\n" +
+            extraHeaders +
+            "Content-Length: ${bytes.size}\r\nConnection: close\r\n\r\n" + body
+    }
+
+    private class TinyHttpServer(
+        private val respond: (method: String, path: String) -> String,
+    ) : AutoCloseable {
+        private val server = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+        val port: Int get() = server.localPort
+        val requests = CopyOnWriteArrayList<String>()
+
+        @Volatile
+        var binaryResponder: ((method: String, path: String) -> ByteArray)? = null
+        @Volatile
+        private var running = true
+        private val worker = Thread {
+            while (running) {
+                try {
+                    server.accept().use { socket ->
+                        socket.soTimeout = 2_000
+                        val input = socket.getInputStream()
+                        val lines = ArrayList<String>()
+                        val current = StringBuilder()
+                        while (true) {
+                            val byte = input.read()
+                            if (byte < 0) break
+                            if (byte == '\n'.code) {
+                                val line = current.toString().trimEnd('\r')
+                                current.setLength(0)
+                                if (line.isEmpty() && lines.isNotEmpty()) break
+                                lines.add(line)
+                            } else {
+                                current.append(byte.toChar())
+                            }
+                        }
+                        val requestLine = lines.firstOrNull() ?: return@use
+                        val parts = requestLine.split(' ')
+                        val method = parts.getOrElse(0) { "" }
+                        val target = parts.getOrElse(1) { "" }
+                        val contentLength = lines.drop(1)
+                            .firstOrNull { it.startsWith("Content-Length:", ignoreCase = true) }
+                            ?.substringAfter(':')?.trim()?.toLongOrNull() ?: 0L
+                        var remaining = contentLength
+                        val scratch = ByteArray(4096)
+                        while (remaining > 0) {
+                            val read = input.read(scratch, 0, minOf(scratch.size.toLong(), remaining).toInt())
+                            if (read < 0) break
+                            remaining -= read
+                        }
+                        requests.add("$method $target")
+                        val responseBytes = binaryResponder?.invoke(method, target)
+                            ?: respond(method, target).toByteArray(Charsets.UTF_8)
+                        socket.getOutputStream().apply {
+                            write(responseBytes)
+                            flush()
+                        }
+                    }
+                } catch (_: Exception) {
+                    if (!running) break
+                }
+            }
+        }.apply {
+            isDaemon = true
+            start()
+        }
+
+        override fun close() {
+            running = false
+            runCatching { server.close() }
+        }
+    }
+
     private fun newController(
         files: Path,
         marker: CoreProcessMarker,
@@ -834,6 +1266,8 @@ class AppControllerTest {
         connectivityAutoDelayMs: Long = 1_200L,
         updateChecker: AppUpdateChecker? = null,
         appVersion: String = "1.0.0",
+        testGroupTimeoutMs: Long = 4_000L,
+        installedAppsProvider: (() -> List<InstalledApp>)? = null,
     ): AppController {
         val effectiveUpdateChecker = updateChecker ?: AppUpdateChecker(AppUpdateHttpTransport {
             UpdateHttpResponse(404, "")
@@ -848,6 +1282,8 @@ class AppControllerTest {
                 connectivityAutoDelayMs = connectivityAutoDelayMs,
                 updateChecker = effectiveUpdateChecker,
                 appVersion = appVersion,
+                testGroupTimeoutMs = testGroupTimeoutMs,
+                installedAppsProvider = installedAppsProvider,
             )
         } else {
             AppController(
@@ -860,6 +1296,8 @@ class AppControllerTest {
                 connectivityAutoDelayMs = connectivityAutoDelayMs,
                 updateChecker = effectiveUpdateChecker,
                 appVersion = appVersion,
+                testGroupTimeoutMs = testGroupTimeoutMs,
+                installedAppsProvider = installedAppsProvider,
             )
         }
     }

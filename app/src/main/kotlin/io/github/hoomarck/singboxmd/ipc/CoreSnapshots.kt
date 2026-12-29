@@ -73,7 +73,7 @@ data class ConnectionSnapshot(
     val process: ProcessInfoSnapshot?,
 )
 
-data class LogEntrySnapshot(val level: Int, val message: String)
+data class LogEntrySnapshot(val level: Int, val message: String, val id: Long = 0L)
 
 /** Bounded in-memory log history used as the Flow's snapshot backing store. */
 class LogRingBuffer(val capacity: Int = DEFAULT_CAPACITY) {
@@ -82,11 +82,19 @@ class LogRingBuffer(val capacity: Int = DEFAULT_CAPACITY) {
     }
 
     private val entries = ArrayDeque<LogEntrySnapshot>(min(capacity, 128))
+    // Monotonic across evictions and clear() so Compose keys never collide.
+    private var nextId: Long = 1L
 
     @Synchronized
     fun add(entry: LogEntrySnapshot) {
+        val assigned = if (entry.id == 0L) {
+            entry.copy(id = nextId++)
+        } else {
+            if (entry.id >= nextId) nextId = entry.id + 1
+            entry
+        }
         if (entries.size == capacity) entries.removeFirst()
-        entries.addLast(entry)
+        entries.addLast(assigned)
     }
 
     @Synchronized

@@ -37,12 +37,12 @@
 ## 📦 下载与安装
 
 > 💡 **首次安装推荐**
-> 绝大多数现代 Android 手机请直接下载 **`SingboxMD-v1.0.0-arm64-v8a.apk`**。如使用较老的 32 位设备、x86 设备或模拟器，请下载 `universal` 全架构版本。
+> 绝大多数现代 Android 手机请直接下载 **`SingboxMD-v1.1.0-arm64-v8a.apk`**。如使用较老的 32 位设备、x86 设备或模拟器，请下载 `universal` 全架构版本。
 
 | 版本 | 适合谁 | 文件名 |
 | :--- | :--- | :--- |
-| **arm64-v8a**（推荐） | 绝大多数现代 64 位 Android 手机 | `SingboxMD-v1.0.0-arm64-v8a.apk` |
-| **universal**（全架构） | 32 位 ARM / x86 / 模拟器等设备 | `SingboxMD-v1.0.0-universal.apk` |
+| **arm64-v8a**（推荐） | 绝大多数现代 64 位 Android 手机 | `SingboxMD-v1.1.0-arm64-v8a.apk` |
+| **universal**（全架构） | 32 位 ARM / x86 / 模拟器等设备 | `SingboxMD-v1.1.0-universal.apk` |
 
 ---
 

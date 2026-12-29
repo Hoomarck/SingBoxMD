@@ -69,15 +69,13 @@ class WhaleBrandAssetsTest {
     }
 
     @Test
-    fun adaptiveLauncher_suppliesBackgroundForegroundAndApi33Monochrome() {
-        val v26 = read("app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml")
-        assertTrue(v26.contains("<background android:drawable=\"@color/ic_launcher_background\" />"))
-        assertTrue(v26.contains("<foreground android:drawable=\"@drawable/ic_launcher_foreground\" />"))
-        assertFalse(v26.contains("monochrome"))
-        val v33 = read("app/src/main/res/mipmap-anydpi-v33/ic_launcher.xml")
-        assertTrue(v33.contains("<background android:drawable=\"@color/ic_launcher_background\" />"))
-        assertTrue(v33.contains("<foreground android:drawable=\"@drawable/ic_launcher_foreground\" />"))
-        assertTrue(v33.contains("<monochrome android:drawable=\"@drawable/ic_whale_monochrome\" />"))
+    fun adaptiveLauncher_usesSingleAnyDpiIconWithAllThreeLayers() {
+        val icon = read("app/src/main/res/mipmap-anydpi/ic_launcher.xml")
+        assertTrue(icon.contains("<background android:drawable=\"@color/ic_launcher_background\" />"))
+        assertTrue(icon.contains("<foreground android:drawable=\"@drawable/ic_launcher_foreground\" />"))
+        assertTrue(icon.contains("<monochrome android:drawable=\"@drawable/ic_whale_monochrome\" />"))
+        assertFalse(existsAtRepoPath("app/src/main/res/mipmap-anydpi-v26"))
+        assertFalse(existsAtRepoPath("app/src/main/res/mipmap-anydpi-v33"))
         val manifest = read("app/src/main/AndroidManifest.xml")
         assertTrue(manifest.contains("android:icon=\"@mipmap/ic_launcher\""))
         assertTrue(manifest.contains("android:roundIcon=\"@mipmap/ic_launcher\""))
@@ -163,5 +161,14 @@ class WhaleBrandAssetsTest {
             current = current.parent
         }
         error("Cannot locate $relative from ${Paths.get("").toAbsolutePath()}")
+    }
+
+    private fun existsAtRepoPath(relative: String): Boolean {
+        var current: Path? = Paths.get("").toAbsolutePath().normalize()
+        while (current != null) {
+            if (Files.exists(current.resolve(relative))) return true
+            current = current.parent
+        }
+        return false
     }
 }

@@ -37,12 +37,12 @@
 ## 📦 Download and Installation
 
 > 💡 **Recommended for first-time installation**
-> For most modern Android phones, download **`SingboxMD-v1.0.0-arm64-v8a.apk`**. For older 32-bit devices, x86 devices, or emulators, download the `universal` build.
+> For most modern Android phones, download **`SingboxMD-v1.1.0-arm64-v8a.apk`**. For older 32-bit devices, x86 devices, or emulators, download the `universal` build.
 
 | Variant | Who it's for | File name |
 | :--- | :--- | :--- |
-| **arm64-v8a** (recommended) | Most modern 64-bit Android phones | `SingboxMD-v1.0.0-arm64-v8a.apk` |
-| **universal** (all architectures) | 32-bit ARM / x86 devices or emulators | `SingboxMD-v1.0.0-universal.apk` |
+| **arm64-v8a** (recommended) | Most modern 64-bit Android phones | `SingboxMD-v1.1.0-arm64-v8a.apk` |
+| **universal** (all architectures) | 32-bit ARM / x86 devices or emulators | `SingboxMD-v1.1.0-universal.apk` |
 
 ---
 

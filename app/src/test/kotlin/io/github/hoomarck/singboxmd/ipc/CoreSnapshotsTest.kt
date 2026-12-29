@@ -24,6 +24,26 @@ class CoreSnapshotsTest {
     }
 
     @Test
+    fun logRingBuffer_assignsMonotonicStableIdsAcrossEvictionAndClear() {
+        val buffer = LogRingBuffer(3)
+        buffer.add(LogEntrySnapshot(1, "one"))
+        buffer.addAll((2..5).map { LogEntrySnapshot(2, "line-$it") })
+        assertEquals(listOf(3L, 4L, 5L), buffer.snapshot().map { it.id })
+        val survivingBefore = buffer.snapshot().drop(1).associate { it.message to it.id }
+        buffer.add(LogEntrySnapshot(3, "newest"))
+        val remaining = buffer.snapshot()
+        assertEquals(listOf(4L, 5L, 6L), remaining.map { it.id })
+        assertEquals(survivingBefore.getValue("line-4"), remaining.first { it.message == "line-4" }.id)
+        assertEquals(survivingBefore.getValue("line-5"), remaining.first { it.message == "line-5" }.id)
+        buffer.clear()
+        buffer.add(LogEntrySnapshot(2, "after-clear"))
+        assertEquals(listOf(7L), buffer.snapshot().map { it.id })
+        buffer.add(LogEntrySnapshot(2, "explicit", id = 100L))
+        buffer.add(LogEntrySnapshot(2, "auto"))
+        assertEquals(listOf(7L, 100L, 101L), buffer.snapshot().map { it.id })
+    }
+
+    @Test
     fun formatRate_handlesZeroBytesBinaryUnitsAndNegativeInput() {
         assertEquals("0 B/s", formatRate(0))
         assertEquals("512 B/s", formatRate(512))

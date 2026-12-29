@@ -9,10 +9,53 @@ import io.nekohasekai.libbox.Func
 import io.nekohasekai.libbox.LocalDNSTransport
 import java.net.InetAddress
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.Executors
+import java.util.concurrent.Executor
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * Bounded daemon pool shared by all DnsResolver queries of one core session.
+ * Core threads time out when idle; saturation beyond the queue runs in the
+ * caller instead of creating unbounded threads.
+ */
+internal class BoundedDnsExecutor(
+    corePoolSize: Int = DEFAULT_CORE_POOL_SIZE,
+    maximumPoolSize: Int = DEFAULT_MAX_POOL_SIZE,
+    keepAliveSeconds: Long = DEFAULT_KEEP_ALIVE_SECONDS,
+    queueCapacity: Int = DEFAULT_QUEUE_CAPACITY,
+) : Executor, AutoCloseable {
+    private val threadNumber = AtomicInteger(1)
+    internal val executor: ThreadPoolExecutor = ThreadPoolExecutor(
+        corePoolSize,
+        maximumPoolSize,
+        keepAliveSeconds,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue(queueCapacity),
+        ThreadFactory { runnable ->
+            Thread(runnable, "singboxmd-dns-${threadNumber.getAndIncrement()}").apply { isDaemon = true }
+        },
+        ThreadPoolExecutor.CallerRunsPolicy(),
+    ).apply { allowCoreThreadTimeOut(true) }
+
+    override fun execute(command: Runnable) = executor.execute(command)
+
+    /** Idempotent shutdown; safe to call from onDestroy / PlatformInterfaceImpl.close. */
+    override fun close() {
+        if (!executor.isShutdown) executor.shutdownNow()
+    }
+
+    companion object {
+        const val DEFAULT_CORE_POOL_SIZE: Int = 4
+        const val DEFAULT_MAX_POOL_SIZE: Int = 16
+        const val DEFAULT_KEEP_ALIVE_SECONDS: Long = 30L
+        const val DEFAULT_QUEUE_CAPACITY: Int = 256
+    }
+}
 
 /**
  * LocalDNSTransport backed by Android 10+ DnsResolver rawQuery/query on the
@@ -21,7 +64,9 @@ import java.util.concurrent.atomic.AtomicReference
  */
 class LocalDnsTransportImpl(
     private val monitor: DefaultInterfaceMonitor,
-) : LocalDNSTransport {
+) : LocalDNSTransport, AutoCloseable {
+    private val dnsExecutor = BoundedDnsExecutor()
+
     override fun raw(): Boolean = true
 
     override fun exchange(ctx: ExchangeContext, message: ByteArray) {
@@ -34,7 +79,7 @@ class LocalDnsTransportImpl(
         val failure = AtomicReference<Throwable?>(null)
         val latch = CountDownLatch(1)
         val signal = CancellationSignal()
-        val executor = newExecutor("singboxmd-dns-raw")
+        val executor = dnsExecutor
         ctx.onCancel(Func {
             signal.cancel()
             if (finished.compareAndSet(false, true)) latch.countDown()
@@ -81,8 +126,6 @@ class LocalDnsTransportImpl(
                 if (error is ErrnoException) ctx.errnoCode(error.errno) else ctx.errnoCode(OsConstants.EIO)
             }
             failure.compareAndSet(null, error)
-        } finally {
-            executor.shutdownNow()
         }
         failure.get()?.let { throw it }
     }
@@ -97,7 +140,7 @@ class LocalDnsTransportImpl(
         val failure = AtomicReference<Throwable?>(null)
         val latch = CountDownLatch(1)
         val signal = CancellationSignal()
-        val executor = newExecutor("singboxmd-dns-lookup")
+        val executor = dnsExecutor
         ctx.onCancel(Func {
             signal.cancel()
             if (finished.compareAndSet(false, true)) latch.countDown()
@@ -155,14 +198,12 @@ class LocalDnsTransportImpl(
                 if (error is ErrnoException) ctx.errnoCode(error.errno) else ctx.errnoCode(OsConstants.EIO)
             }
             failure.compareAndSet(null, error)
-        } finally {
-            executor.shutdownNow()
         }
         failure.get()?.let { throw it }
     }
 
-    private fun newExecutor(name: String) = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, name).apply { isDaemon = true }
+    override fun close() {
+        dnsExecutor.close()
     }
 
     private companion object {

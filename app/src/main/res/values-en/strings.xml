@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<resources>
+<resources xmlns:tools="http://schemas.android.com/tools">
     <string name="app_name">SingboxMD</string>
 
     <!-- Background service notification -->
@@ -35,7 +35,6 @@
 
     <!-- Overview -->
     <string name="overview_title">Overview</string>
-    <string name="power_connecting">Connecting…</string>
     <string name="action_disconnect">Disconnect</string>
     <string name="action_connect_vpn">Connect VPN</string>
     <string name="overview_mode_title">Proxy mode</string>
@@ -50,7 +49,10 @@
     <string name="traffic_unknown">Traffic data unavailable</string>
     <string name="overview_expiry">Expires</string>
     <string name="overview_country">Country</string>
-    <string name="node_count_value">%1$d nodes</string>
+    <plurals name="node_count_value">
+        <item quantity="one">%1$d node</item>
+        <item quantity="other">%1$d nodes</item>
+    </plurals>
     <string name="overview_used_of_total">Used %1$s of %2$s (%3$d%%)</string>
     <string name="overview_metrics_title">Live metrics</string>
     <string name="overview_metrics_live">Core telemetry refreshes every second</string>
@@ -255,8 +257,6 @@
     <string name="tun_stack_gvisor">gVisor</string>
     <string name="tun_stack_mixed">Mixed</string>
     <string name="tun_stack_system">System</string>
-    <string name="settings_auto_route_title">Auto route</string>
-    <string name="settings_auto_route_supporting">Route device traffic through the TUN automatically</string>
     <string name="settings_strict_route_title">Strict route</string>
     <string name="settings_strict_route_supporting">Prevent traffic from bypassing the TUN</string>
     <string name="settings_local_proxy_title">Local proxy sharing</string>
@@ -269,7 +269,7 @@
     <string name="advanced_title">Advanced</string>
     <string name="advanced_nav_summary">VPN &amp; network and rule sets</string>
     <string name="per_app_title">Per-app proxy</string>
-    <string name="per_app_nav_summary">%1$s · %2$d selected</string>
+    <string name="per_app_nav_summary" tools:ignore="PluralsCandidate">%1$s · %2$d selected</string>
     <string name="per_app_mode_off">Off</string>
     <string name="per_app_mode_disallow">Blacklist</string>
     <string name="per_app_mode_allow">Whitelist</string>
@@ -278,7 +278,10 @@
     <string name="per_app_mode_allow_supporting">Only selected apps use the VPN; with none selected, only this app is excluded.</string>
     <string name="per_app_search_hint">Search app name or package…</string>
     <string name="per_app_show_system">Show system apps</string>
-    <string name="per_app_selected_count">%1$d apps selected</string>
+    <plurals name="per_app_selected_count">
+        <item quantity="one">%1$d app selected</item>
+        <item quantity="other">%1$d apps selected</item>
+    </plurals>
     <string name="per_app_no_permission_title">No permission. Please grant access.</string>
     <string name="per_app_grant_permission">Grant Permission</string>
     <string name="per_app_action_save">Save per-app proxy</string>
@@ -295,13 +298,19 @@
 
     <!-- Settings: rule sets -->
     <string name="rule_sets_title">Rule-set manager</string>
-    <string name="rule_sets_nav_summary">%1$d scanned · %2$d pending</string>
+    <string name="rule_sets_nav_summary" tools:ignore="PluralsCandidate">%1$d scanned · %2$d pending</string>
     <string name="rule_sets_supporting">Scans local rule sets referenced by profiles, Mixins, and the runtime config. Updates while connected go to .pending and apply atomically on core restart.</string>
     <string name="action_repair_missing">Fetch missing</string>
     <string name="action_update_all_rules">Check updates</string>
-    <string name="rules_pending_notice">%1$d rule sets are in .pending and will apply after restarting the core.</string>
+    <plurals name="rules_pending_notice">
+        <item quantity="one">%1$d rule set is in .pending and will apply after restarting the core.</item>
+        <item quantity="other">%1$d rule sets are in .pending and will apply after restarting the core.</item>
+    </plurals>
     <string name="rules_scanned_title">Scanned rule sets</string>
-    <string name="rules_scanned_count">%1$d files</string>
+    <plurals name="rules_scanned_count">
+        <item quantity="one">%1$d file</item>
+        <item quantity="other">%1$d files</item>
+    </plurals>
     <string name="rules_empty_title">No rule sets found</string>
     <string name="rules_empty_supporting">This config may not reference local rule sets yet.</string>
     <string name="rules_format_srs">SRS binary</string>
@@ -402,7 +411,7 @@
     <string name="notice_rule_scan_failed">Failed to scan rule sets</string>
     <string name="notice_rules_none_missing">No missing rule sets</string>
     <string name="notice_rules_action_failed">Failed to update rule sets</string>
-    <string name="notice_rules_updated">Rule sets processed: %1$d/%2$d succeeded, %3$d pending</string>
+    <string name="notice_rules_updated" tools:ignore="PluralsCandidate">Rule sets processed: %1$d/%2$d succeeded, %3$d pending</string>
     <string name="notice_webdav_url_missing">Enter a WebDAV server URL first</string>
     <string name="notice_webdav_connected_existing">WebDAV connected; a backup exists</string>
     <string name="notice_webdav_connected_empty">WebDAV connected; no backup yet</string>
@@ -411,7 +420,7 @@
     <string name="notice_backup_uploaded">Backup uploaded (revision %1$d, %2$s)</string>
     <string name="notice_backup_up_to_date">Cloud is already up to date</string>
     <string name="notice_backup_failed">Backup failed</string>
-    <string name="notice_restore_done">Restored %1$d files; processed %2$d missing rule sets</string>
+    <string name="notice_restore_done" tools:ignore="PluralsCandidate">Restored %1$d files; processed %2$d missing rule sets</string>
     <string name="notice_restore_failed">Restore failed</string>
     <string name="notice_backup_exported">Local backup exported (%1$s)</string>
     <string name="notice_backup_export_failed">Failed to export local backup</string>

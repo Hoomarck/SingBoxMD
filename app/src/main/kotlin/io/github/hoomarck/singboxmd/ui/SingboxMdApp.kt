@@ -1,7 +1,6 @@
 package io.github.hoomarck.singboxmd.ui
 
 import android.app.Activity
-import android.graphics.drawable.ColorDrawable
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.ContentTransform
@@ -58,6 +57,8 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
@@ -81,6 +82,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.core.graphics.drawable.toDrawable
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.hoomarck.singboxmd.R
@@ -110,6 +112,27 @@ private val Tabs = listOf(
     TabSpec(AppTab.SETTINGS, R.string.tab_settings, R.drawable.ic_settings),
 )
 
+/**
+ * R8-safe saver for the detail back stack: enum names are persisted as plain
+ * strings instead of relying on default Serializable handling of Pair/Enum.
+ * Unknown names are dropped on restore rather than crashing the screen.
+ */
+internal val DetailStackSaver: Saver<List<Pair<AppTab, SettingsDetail>>, Any> = listSaver(
+    save = { stack -> stack.map { (owner, target) -> "${owner.name}:${target.name}" } },
+    restore = { saved ->
+        saved.mapNotNull { encoded ->
+            val parts = encoded.split(':', limit = 2)
+            if (parts.size != 2) return@mapNotNull null
+            val owner = enumOrNull<AppTab>(parts[0]) ?: return@mapNotNull null
+            val target = enumOrNull<SettingsDetail>(parts[1]) ?: return@mapNotNull null
+            owner to target
+        }
+    },
+)
+
+private inline fun <reified T : Enum<T>> enumOrNull(name: String): T? =
+    enumValues<T>().firstOrNull { it.name == name }
+
 @Composable
 fun SingboxMdApp(controller: AppController) {
     val shared by controller.shared.collectAsStateWithLifecycle()
@@ -126,7 +149,7 @@ fun SingboxMdApp(controller: AppController) {
         if (!view.isInEditMode) {
             SideEffect {
                 val window = (view.context as? Activity)?.window ?: return@SideEffect
-                window.setBackgroundDrawable(ColorDrawable(colorScheme.surface.toArgb()))
+                window.setBackgroundDrawable(colorScheme.surface.toArgb().toDrawable())
                 val controllerCompat = WindowCompat.getInsetsController(window, view)
                 controllerCompat.isAppearanceLightStatusBars = !darkTheme
                 controllerCompat.isAppearanceLightNavigationBars = !darkTheme
@@ -157,13 +180,17 @@ fun SingboxMdApp(controller: AppController) {
 
         // Detail back stack of (owning tab, detail) pairs. Keeping the underlying tab
         // shell in composition preserves tab scroll state and the bottom capsule.
-        var detailStack by rememberSaveable { mutableStateOf<List<Pair<AppTab, SettingsDetail>>>(emptyList()) }
+        var detailStack by rememberSaveable(stateSaver = DetailStackSaver) {
+            mutableStateOf<List<Pair<AppTab, SettingsDetail>>>(emptyList())
+        }
         val motion = MaterialTheme.motionScheme
         val popDetail: () -> Unit = {
             if (detailStack.isNotEmpty()) detailStack = detailStack.dropLast(1)
         }
         val openDetail: (AppTab, SettingsDetail) -> Unit = { owner, target ->
-            detailStack = detailStack + (owner to target)
+            val entry = owner to target
+            // Ignore double taps on the same row that would push an identical page twice.
+            if (detailStack.lastOrNull() != entry) detailStack = detailStack + entry
         }
 
         BackHandler(enabled = detailStack.isNotEmpty()) { popDetail() }

@@ -59,10 +59,19 @@ data class RuleSetFileInfo(
 class RuleSetManager(
     private val coreDirectory: Path,
     val rulesetsDirectory: Path = coreDirectory.resolve("rulesets"),
-    private val client: OkHttpClient = OkHttpClient(),
+    private val client: OkHttpClient? = null,
     private val defaultBaseUrl: String = DEFAULT_BASE_URL,
     private val userAgent: String = RULE_SET_USER_AGENT,
 ) {
+    // Local-only operations (scan/count) must not construct an HTTP client.
+    private val httpClientDelegate = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        client ?: HttpClients.defaultClient()
+    }
+    private val httpClient: OkHttpClient get() = httpClientDelegate.value
+
+    /** Test/diagnostic hook: whether the lazy network client has been materialized. */
+    internal val isHttpClientInitialized: Boolean get() = httpClientDelegate.isInitialized()
+
     val pendingDirectory: Path get() = rulesetsDirectory.resolve(PENDING_DIRECTORY_NAME)
 
     /**
@@ -429,7 +438,9 @@ class RuleSetManager(
         return try {
             download(url)
         } catch (error: IOException) {
-            if (mirror == null || error is RuleSetHttpException || error is RuleSetEmptyBodyException) throw error
+            // Only a direct 404 means the managed resource is absent upstream; 429/5xx
+            // and transport/empty-body failures may fall back to the jsDelivr mirror.
+            if (mirror == null || (error is RuleSetHttpException && error.code == 404)) throw error
             try {
                 download(mirror)
             } catch (mirrorError: IOException) {
@@ -443,9 +454,11 @@ class RuleSetManager(
 
     private fun download(url: String): ByteArray {
         val request = Request.Builder().url(url).header("User-Agent", userAgent).get().build()
-        client.newCall(request).execute().use { response ->
+        httpClient.newCall(request).execute().use { response ->
             if (!response.isSuccessful) throw RuleSetHttpException(response.code, url)
-            return response.body?.bytes() ?: throw RuleSetEmptyBodyException(url)
+            val bytes = BoundedIo.readResponse(response, MAX_RULESET_RESPONSE_BYTES, "规则集响应")
+            if (bytes.isEmpty()) throw RuleSetEmptyBodyException(url)
+            return bytes
         }
     }
 
@@ -458,7 +471,7 @@ class RuleSetManager(
         return MIRROR_PREFIX + url.substring(DEFAULT_RAW_PREFIX.length)
     }
 
-    private class RuleSetHttpException(code: Int, url: String) : IOException("HTTP $code ($url)")
+    private class RuleSetHttpException(val code: Int, url: String) : IOException("HTTP $code ($url)")
 
     private class RuleSetEmptyBodyException(url: String) : IOException("规则集响应为空：$url")
 
@@ -509,6 +522,7 @@ class RuleSetManager(
             "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/"
         const val RULE_SET_USER_AGENT: String = "SingBoxWinUI"
         const val PENDING_DIRECTORY_NAME: String = ".pending"
+        const val MAX_RULESET_RESPONSE_BYTES: Int = 32 * 1024 * 1024
 
         private fun stringValue(element: Any?): String? =
             (element as? JsonPrimitive)?.takeIf { it.isString }?.content

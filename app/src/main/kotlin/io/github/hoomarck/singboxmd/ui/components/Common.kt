@@ -36,11 +36,13 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -50,6 +52,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.hoomarck.singboxmd.R
 import io.github.hoomarck.singboxmd.ui.theme.Spacing
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
  * Optional package icon: uses the cached real launcher icon when available and
@@ -63,10 +67,20 @@ fun PackageIcon(
     @DrawableRes fallback: Int = R.drawable.ic_apps,
 ) {
     val context = LocalContext.current
-    val bitmap = remember(packageName) { AppIconCache.get(context, packageName) }
-    if (bitmap != null) {
+    val bitmap by produceState<ImageBitmap?>(
+        initialValue = AppIconCache.getCached(packageName),
+        key1 = packageName,
+    ) {
+        if (value == null && !packageName.isNullOrBlank()) {
+            value = withContext(Dispatchers.IO) {
+                AppIconCache.get(context.applicationContext, packageName)
+            }
+        }
+    }
+    val icon = bitmap
+    if (icon != null) {
         Image(
-            bitmap = bitmap,
+            bitmap = icon,
             contentDescription = contentDescription,
             modifier = modifier,
         )

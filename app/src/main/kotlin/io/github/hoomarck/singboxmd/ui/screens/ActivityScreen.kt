@@ -1,5 +1,7 @@
 package io.github.hoomarck.singboxmd.ui.screens
 
+import android.content.ClipData
+import android.content.Context
 import android.content.Intent
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -31,6 +33,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -47,6 +50,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.hoomarck.singboxmd.R
 import io.github.hoomarck.singboxmd.ipc.ConnectionSnapshot
@@ -63,6 +67,7 @@ import io.github.hoomarck.singboxmd.ui.components.SegmentOption
 import io.github.hoomarck.singboxmd.ui.components.SmallStatusPill
 import io.github.hoomarck.singboxmd.ui.format.formatBytes
 import io.github.hoomarck.singboxmd.ui.theme.Spacing
+import java.io.File
 import java.util.Locale
 
 @Composable
@@ -126,6 +131,13 @@ private fun ConnectionsSection(
     val connections by controller.client.connections.collectAsStateWithLifecycle()
     val installedApps by controller.installedApps.collectAsStateWithLifecycle()
     val appLabels = remember(installedApps) { installedApps.associate { it.packageName to it.label } }
+    // Only map native connection snapshots while this tab is visible, and load
+    // the app-label index (with its async icons) on demand for process names.
+    DisposableEffect(controller) {
+        controller.client.setConnectionsObserved(true)
+        onDispose { controller.client.setConnectionsObserved(false) }
+    }
+    LaunchedEffect(Unit) { controller.ensureInstalledAppsLoaded() }
     var query by rememberSaveable { mutableStateOf("") }
     var networkFilter by rememberSaveable { mutableIntStateOf(0) }
 
@@ -523,12 +535,8 @@ private fun LogsSection(
                     if (filtered.isNotEmpty()) {
                         val shared = filtered.joinToString("\n") { entry ->
                             "[${logLevelLabel(entry.level)}] ${entry.message}"
-                        }.takeLast(MAX_SHARE_CHARS)
-                        val intent = Intent(Intent.ACTION_SEND).apply {
-                            type = "text/plain"
-                            putExtra(Intent.EXTRA_SUBJECT, shareSubject)
-                            putExtra(Intent.EXTRA_TEXT, shared)
                         }
+                        val intent = buildLogShareIntent(context, shared, shareSubject)
                         runCatching {
                             context.startActivity(Intent.createChooser(intent, shareChooserTitle))
                         }.onFailure {
@@ -564,8 +572,7 @@ private fun LogsSection(
                 contentPadding = PaddingValues(top = Spacing.xs, bottom = contentBottomPadding),
                 verticalArrangement = Arrangement.spacedBy(Spacing.xs),
             ) {
-                items(filtered.size, key = { index -> index }) { index ->
-                    val entry = filtered[index]
+                items(filtered, key = { it.id }) { entry ->
                     LogRow(entry)
                 }
             }
@@ -573,7 +580,43 @@ private fun LogsSection(
     }
 }
 
-private const val MAX_SHARE_CHARS = 300_000
+private const val MAX_SHARE_FALLBACK_CHARS = 64_000
+
+/**
+ * Shares logs as a cache file through FileProvider so large logs never cross the
+ * Binder transaction limit as an EXTRA_TEXT payload. If the file cannot be
+ * written or exposed, falls back to a bounded EXTRA_TEXT share.
+ */
+internal fun buildLogShareIntent(
+    context: Context,
+    logText: String,
+    shareSubject: String,
+): Intent {
+    val base = Intent(Intent.ACTION_SEND).apply {
+        type = "text/plain"
+        putExtra(Intent.EXTRA_SUBJECT, shareSubject)
+    }
+    val fileIntent = runCatching {
+        val directory = File(context.cacheDir, "shared_logs")
+        if (directory.exists()) {
+            directory.listFiles()?.forEach { old -> old.delete() }
+        } else if (!directory.mkdirs()) {
+            error("Cannot create shared_logs cache directory")
+        }
+        val file = File(directory, "singboxmd-logs.txt")
+        file.writeText(logText, Charsets.UTF_8)
+        val uri = FileProvider.getUriForFile(context, context.packageName + ".fileprovider", file)
+        Intent(base).apply {
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            putExtra(Intent.EXTRA_STREAM, uri)
+            clipData = ClipData.newRawUri("SingboxMD logs", uri)
+        }
+    }.getOrNull()
+    if (fileIntent != null) return fileIntent
+    return base.apply {
+        putExtra(Intent.EXTRA_TEXT, logText.takeLast(MAX_SHARE_FALLBACK_CHARS))
+    }
+}
 
 private fun logLevelLabel(level: Int): String = when {
     level <= 0 -> "PANIC"

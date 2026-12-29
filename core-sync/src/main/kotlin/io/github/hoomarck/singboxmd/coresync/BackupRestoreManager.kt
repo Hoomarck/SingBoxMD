@@ -45,10 +45,20 @@ import javax.xml.parsers.DocumentBuilderFactory
  */
 class BackupRestoreManager(
     val coreDirectory: Path,
-    private val client: OkHttpClient = OkHttpClient(),
+    private val client: OkHttpClient? = null,
     private val clock: Clock = Clock.systemUTC(),
     private val defaultRuleSetBaseUrl: String = RuleSetManager.DEFAULT_BASE_URL,
 ) {
+    // Local-only operations (zip export/restore, loadSyncState) must not
+    // construct an HTTP client; only WebDAV calls materialize it.
+    private val httpClientDelegate = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        client ?: HttpClients.defaultClient()
+    }
+    private val httpClient: OkHttpClient get() = httpClientDelegate.value
+
+    /** Test/diagnostic hook: whether the lazy network client has been materialized. */
+    internal val isHttpClientInitialized: Boolean get() = httpClientDelegate.isInitialized()
+
     val androidSettingsStore: AndroidSettingsStore = AndroidSettingsStore(coreDirectory)
     val appSettingsStore: AppSettingsAstStore = AppSettingsAstStore(coreDirectory)
     val syncStatePath: Path = coreDirectory.resolve(SYNC_STATE_FILE_NAME)
@@ -87,19 +97,35 @@ class BackupRestoreManager(
 
     /** Creates a local backup, ensuring Android settings exist so they are carried in the archive. */
     @JvmOverloads
-    fun createBackup(revision: Int? = null): ByteArray {
+    fun createBackup(revision: Int? = null, sanitizeCredentials: Boolean = false): ByteArray {
         ensureAndroidSettingsFile()
-        return createBackup(buildManifest(revision))
+        return createBackup(buildManifest(revision), sanitizeCredentials)
     }
 
-    /** Packages only contract entries and appends sync_manifest.json; never includes sync_state.json. */
-    fun createBackup(manifest: SyncManifest): ByteArray {
+    /**
+     * Packages only contract entries and appends sync_manifest.json; never includes sync_state.json.
+     * With [sanitizeCredentials] the archive copy of android_settings.json has an empty
+     * webDavPassword; the on-disk file and SharedHash inputs are left untouched.
+     */
+    fun createBackup(manifest: SyncManifest, sanitizeCredentials: Boolean = false): ByteArray {
         val buffer = ByteArrayOutputStream()
         ZipOutputStream(buffer, FileSupport.UTF8).use { zip ->
             for (relative in enumerateBackupFiles()) {
                 val file = coreDirectory.resolve(relative)
                 zip.putNextEntry(ZipEntry(relative.replace('\\', '/')))
-                Files.copy(file, zip)
+                if (sanitizeCredentials && relative == ANDROID_SETTINGS_FILE_NAME) {
+                    val settings = SharedJson.decodeFromString(
+                        AndroidSettings.serializer(),
+                        FileSupport.readText(file),
+                    )
+                    val sanitized = settings.copy(webDavPassword = "")
+                    zip.write(
+                        SharedJson.encodeToString(AndroidSettings.serializer(), sanitized)
+                            .toByteArray(FileSupport.UTF8),
+                    )
+                } else {
+                    Files.copy(file, zip)
+                }
                 zip.closeEntry()
             }
             zip.putNextEntry(ZipEntry(MANIFEST_FILE_NAME))
@@ -116,12 +142,18 @@ class BackupRestoreManager(
                     val entry = zip.nextEntry ?: break
                     val name = entry.name.replace('\\', '/')
                     if (name.equals(MANIFEST_FILE_NAME, ignoreCase = true)) {
-                        val bytes = zip.readBytes()
+                        val bytes = try {
+                            BoundedIo.read(zip, MAX_MANIFEST_BYTES, "同步清单")
+                        } catch (error: BoundedReadException) {
+                            throw UnsafeArchiveException(error.message ?: "同步清单超过安全上限", error)
+                        }
                         return SharedJson.decodeFromString(SyncManifest.serializer(), bytes.toString(FileSupport.UTF8))
                     }
                 }
                 null
             }
+        } catch (error: UnsafeArchiveException) {
+            throw error
         } catch (_: Exception) {
             null
         }
@@ -212,7 +244,7 @@ class BackupRestoreManager(
          */
         fromCloud: Boolean = responseEtag != null,
     ): BackupRestoreResult {
-        val entries = readAndValidateArchive(zipBytes)
+        val entries = preserveWebDavPasswordIfNeeded(readAndValidateArchive(zipBytes))
         val manifest = tryReadManifest(zipBytes)
         val root = coreDirectory.toAbsolutePath().normalize()
         Files.createDirectories(root)
@@ -275,17 +307,67 @@ class BackupRestoreManager(
         val bytes: ByteArray,
     )
 
+    /**
+     * A sanitized local export intentionally blanks webDavPassword. When the
+     * archive targets the same WebDAV account already configured on this device,
+     * keep the locally saved password instead of wiping it during restore.
+     */
+    private fun preserveWebDavPasswordIfNeeded(entries: List<RestoreEntry>): List<RestoreEntry> {
+        val index = entries.indexOfFirst {
+            !it.isDirectory && it.normalizedPath == ANDROID_SETTINGS_FILE_NAME
+        }
+        if (index < 0) return entries
+        val entry = entries[index]
+        val incoming = try {
+            SharedJson.decodeFromString(AndroidSettings.serializer(), entry.bytes.toString(FileSupport.UTF8))
+        } catch (_: Exception) {
+            return entries
+        }
+        if (incoming.webDavPassword.isNotEmpty()) return entries
+        val local = runCatching { androidSettingsStore.load(persistDefault = false) }.getOrNull()
+            ?: return entries
+        if (local.webDavPassword.isEmpty() ||
+            local.webDavUrl != incoming.webDavUrl ||
+            local.webDavUsername != incoming.webDavUsername
+        ) {
+            return entries
+        }
+        val merged = incoming.copy(webDavPassword = local.webDavPassword)
+        val updated = entries.toMutableList()
+        updated[index] = entry.copy(
+            bytes = SharedJson.encodeToString(AndroidSettings.serializer(), merged).toByteArray(FileSupport.UTF8),
+        )
+        return updated
+    }
+
     private fun readAndValidateArchive(zipBytes: ByteArray): List<RestoreEntry> {
         val entries = ArrayList<RestoreEntry>()
         val seenPayloadPaths = HashSet<String>()
+        var totalUncompressedBytes = 0L
         try {
             ZipInputStream(ByteArrayInputStream(zipBytes), FileSupport.UTF8).use { zip ->
                 while (true) {
                     val entry = zip.nextEntry ?: break
+                    if (entries.size >= MAX_ARCHIVE_ENTRIES) {
+                        throw UnsafeArchiveException("备份包条目数超过 $MAX_ARCHIVE_ENTRIES 上限")
+                    }
                     val original = entry.name
                     val normalized = normalizeArchivePath(original)
                     val directory = original.endsWith("/") || original.endsWith("\\")
-                    val data = if (directory) ByteArray(0) else zip.readBytes()
+                    val data = if (directory) {
+                        ByteArray(0)
+                    } else {
+                        val bytes = try {
+                            BoundedIo.read(zip, MAX_ARCHIVE_ENTRY_BYTES, "备份包条目 $original")
+                        } catch (error: BoundedReadException) {
+                            throw UnsafeArchiveException(error.message ?: "备份包条目超过安全上限", error)
+                        }
+                        totalUncompressedBytes += bytes.size.toLong()
+                        if (totalUncompressedBytes > MAX_ARCHIVE_TOTAL_BYTES) {
+                            throw UnsafeArchiveException("备份包解压总大小超过 $MAX_ARCHIVE_TOTAL_BYTES 字节上限")
+                        }
+                        bytes
+                    }
                     val restoreEntry = RestoreEntry(original, normalized, directory, data)
                     if (!directory && !isMetadataEntry(normalized)) {
                         validateAllowedPayloadPath(restoreEntry)
@@ -300,6 +382,8 @@ class BackupRestoreManager(
             }
         } catch (error: UnsafeArchiveException) {
             throw error
+        } catch (error: BoundedReadException) {
+            throw UnsafeArchiveException(error.message ?: "备份包解压超过安全上限", error)
         } catch (error: IOException) {
             throw UnsafeArchiveException("备份包不是可读取的 zip：${error.message}", error)
         } catch (error: IllegalArgumentException) {
@@ -524,7 +608,7 @@ class BackupRestoreManager(
         var contentLength: Long? = null
 
         val headRequest = authorized(endpoint, targetUrl).head().build()
-        client.newCall(headRequest).execute().use { response ->
+        httpClient.newCall(headRequest).execute().use { response ->
             when {
                 response.code == 404 -> return WebDavRemoteProbeResult(exists = false)
                 response.isSuccessful -> {
@@ -546,7 +630,7 @@ class BackupRestoreManager(
             .method("PROPFIND", PROP_FIND_BODY.toRequestBody("application/xml; charset=utf-8".toMediaType()))
             .header("Depth", "0")
             .build()
-        client.newCall(propRequest).execute().use { response ->
+        httpClient.newCall(propRequest).execute().use { response ->
             if (response.code == 404) return WebDavRemoteProbeResult(exists = false)
             if (!response.isSuccessful) {
                 if (headSucceeded) return WebDavRemoteProbeResult(true, etag, lastModified, contentLength)
@@ -740,10 +824,11 @@ class BackupRestoreManager(
         val request = authorized(endpoint, "$base/$LATEST_FILE_NAME").get().build()
         val payload: ByteArray
         var etag: String?
-        client.newCall(request).execute().use { response ->
+        httpClient.newCall(request).execute().use { response ->
             if (!response.isSuccessful) throw IOException("WebDAV 下载失败：HTTP ${response.code}")
             etag = extractEtag(response)
-            payload = response.body?.bytes() ?: throw IOException("WebDAV 下载响应为空")
+            payload = BoundedIo.readResponse(response, MAX_WEBDAV_DOWNLOAD_BYTES, "WebDAV 下载响应")
+            if (payload.isEmpty()) throw IOException("WebDAV 下载响应为空")
         }
         if (!isValidZip(payload)) throw IOException("云端文件不是合法的 zip 备份包")
         if (etag.isNullOrBlank()) {
@@ -781,7 +866,7 @@ class BackupRestoreManager(
         val base = normalizeBaseUrl(endpoint)
         try {
             val mkcol = authorized(endpoint, "$base/").method("MKCOL", ByteArray(0).toRequestBody(null)).build()
-            client.newCall(mkcol).execute().close()
+            httpClient.newCall(mkcol).execute().close()
         } catch (_: Exception) {
             // Directory may already exist or server may forbid MKCOL; still attempt PUT.
         }
@@ -790,7 +875,7 @@ class BackupRestoreManager(
             .put(payload.toRequestBody("application/zip".toMediaType()))
             .build()
         var etag: String?
-        client.newCall(request).execute().use { response ->
+        httpClient.newCall(request).execute().use { response ->
             if (!response.isSuccessful) throw IOException("WebDAV 上传失败：HTTP ${response.code}")
             etag = extractEtag(response)
         }
@@ -812,7 +897,7 @@ class BackupRestoreManager(
         }
         return try {
             val request = authorized(endpoint, "$base/$LATEST_FILE_NAME").get().build()
-            client.newCall(request).execute().use { response ->
+            httpClient.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) return null
                 tryReadManifest(response.body?.bytes() ?: return null)
             }
@@ -886,6 +971,12 @@ class BackupRestoreManager(
         const val LATEST_FILE_NAME: String = "singbox-backup-latest.zip"
         const val MANIFEST_FILE_NAME: String = "sync_manifest.json"
         const val SYNC_STATE_FILE_NAME: String = "sync_state.json"
+        const val ANDROID_SETTINGS_FILE_NAME: String = "android_settings.json"
+        const val MAX_ARCHIVE_ENTRIES: Int = 256
+        const val MAX_ARCHIVE_ENTRY_BYTES: Int = 16 * 1024 * 1024
+        const val MAX_ARCHIVE_TOTAL_BYTES: Int = 64 * 1024 * 1024
+        const val MAX_MANIFEST_BYTES: Int = 256 * 1024
+        const val MAX_WEBDAV_DOWNLOAD_BYTES: Int = 64 * 1024 * 1024
         const val SHARED_SETTINGS_LOGICAL_PATH: String = SharedHash.SHARED_SETTINGS_LOGICAL_PATH
         const val DEVICE_NAME: String = "android"
 

@@ -8,25 +8,26 @@ import android.graphics.drawable.Drawable
 import android.util.LruCache
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.core.graphics.createBitmap
 
 /**
- * Small bounded cache of package icons keyed by package name. Preloading runs
- * on the controller's IO scope; rows only perform a fast lookup while scrolling.
+ * Small bounded cache of package icons keyed by package name. Icons are decoded
+ * lazily on an IO dispatcher when a visible row misses; the main thread only
+ * calls [getCached] so scrolling never performs PackageManager IPC or decoding.
  */
 object AppIconCache {
-    // Most devices have 150-350 installed packages; keeping all decoded icons
-    // resident avoids main-thread PackageManager work while scrolling.
+    // Most devices have 150-350 installed packages; keeping decoded icons only
+    // for rows the user actually saw avoids eagerly decoding hundreds of icons.
     private const val MAX_ENTRIES = 512
     private val cache = LruCache<String, ImageBitmap>(MAX_ENTRIES)
 
-    fun preload(context: Context, packageNames: List<String>) {
-        val app = context.applicationContext
-        for (pkg in packageNames) {
-            if (cache.get(pkg) != null) continue
-            load(app, pkg)?.let { cache.put(pkg, it) }
-        }
+    /** Pure in-memory lookup: never touches PackageManager. */
+    fun getCached(packageName: String?): ImageBitmap? {
+        if (packageName.isNullOrBlank()) return null
+        return cache.get(packageName)
     }
 
+    /** Loads a missing icon; call from an IO dispatcher, never from composition. */
     fun get(context: Context, packageName: String?): ImageBitmap? {
         if (packageName.isNullOrBlank()) return null
         cache.get(packageName)?.let { return it }
@@ -50,7 +51,7 @@ object AppIconCache {
             val scaled = Bitmap.createScaledBitmap(source, sizePx, sizePx, true)
             return scaled.asImageBitmap()
         }
-        val target = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+        val target = createBitmap(sizePx, sizePx)
         val canvas = Canvas(target)
         setBounds(0, 0, sizePx, sizePx)
         draw(canvas)

@@ -35,7 +35,6 @@
 
     <!-- Overview -->
     <string name="overview_title">概覽</string>
-    <string name="power_connecting">連線中…</string>
     <string name="action_disconnect">斷開連線</string>
     <string name="action_connect_vpn">啟動 VPN</string>
     <string name="overview_mode_title">代理模式</string>
@@ -50,7 +49,9 @@
     <string name="traffic_unknown">流量資訊暫不可用</string>
     <string name="overview_expiry">到期時間</string>
     <string name="overview_country">國家</string>
-    <string name="node_count_value">%1$d 個節點</string>
+    <plurals name="node_count_value">
+        <item quantity="other">%1$d 個節點</item>
+    </plurals>
     <string name="overview_used_of_total">已用 %1$s / 共 %2$s（%3$d%%）</string>
     <string name="overview_metrics_title">即時指標</string>
     <string name="overview_metrics_live">核心資料每秒更新</string>
@@ -255,8 +256,6 @@
     <string name="tun_stack_gvisor">gVisor</string>
     <string name="tun_stack_mixed">Mixed</string>
     <string name="tun_stack_system">System</string>
-    <string name="settings_auto_route_title">自動路由</string>
-    <string name="settings_auto_route_supporting">自動將裝置流量路由到 TUN</string>
     <string name="settings_strict_route_title">嚴格路由</string>
     <string name="settings_strict_route_supporting">防止流量繞過 TUN 洩漏</string>
     <string name="settings_local_proxy_title">本機代理共用</string>
@@ -278,7 +277,9 @@
     <string name="per_app_mode_allow_supporting">僅代理所選應用；未選擇任何應用時，只排除本應用。</string>
     <string name="per_app_search_hint">搜尋應用名稱或包名…</string>
     <string name="per_app_show_system">顯示系統應用</string>
-    <string name="per_app_selected_count">已選擇 %1$d 個應用</string>
+    <plurals name="per_app_selected_count">
+        <item quantity="other">已選擇 %1$d 個應用</item>
+    </plurals>
     <string name="per_app_no_permission_title">無授權，請賦予權限</string>
     <string name="per_app_grant_permission">前往授權</string>
     <string name="per_app_action_save">儲存分應用代理</string>
@@ -299,9 +300,13 @@
     <string name="rule_sets_supporting">掃描訂閱、Mixin 與執行設定引用的本機規則集。執行時更新先寫入 .pending，重啟核心時原子生效。</string>
     <string name="action_repair_missing">補齊缺失</string>
     <string name="action_update_all_rules">檢查更新</string>
-    <string name="rules_pending_notice">有 %1$d 個規則集位於 .pending，等待重啟核心生效。</string>
+    <plurals name="rules_pending_notice">
+        <item quantity="other">有 %1$d 個規則集位於 .pending，等待重啟核心生效。</item>
+    </plurals>
     <string name="rules_scanned_title">已掃描的規則集</string>
-    <string name="rules_scanned_count">共 %1$d 個檔案</string>
+    <plurals name="rules_scanned_count">
+        <item quantity="other">共 %1$d 個檔案</item>
+    </plurals>
     <string name="rules_empty_title">暫未發現規則集</string>
     <string name="rules_empty_supporting">設定可能未引用本機規則集，或尚未匯入規則集檔案。</string>
     <string name="rules_format_srs">SRS 二進位格式</string>
