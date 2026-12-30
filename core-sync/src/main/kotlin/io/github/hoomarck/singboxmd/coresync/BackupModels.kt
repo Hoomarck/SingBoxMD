@@ -70,6 +70,8 @@ data class BackupRestoreResult(
     val syncState: SyncState?,
     val missingRuleSets: List<String> = emptyList(),
     val ruleSetResults: List<RuleSetAcquireResult> = emptyList(),
+    /** Local non-managed rule sets referenced by config that must be imported manually (never downloaded). */
+    val missingCustomRuleSets: List<String> = emptyList(),
 )
 
 /** Raised when a backup archive has an unsafe path or is not a readable zip. */

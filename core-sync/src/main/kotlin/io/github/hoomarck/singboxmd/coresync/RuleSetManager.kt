@@ -5,6 +5,7 @@ import io.github.hoomarck.singboxmd.coreconfig.parseJsonObject
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.IOException
@@ -12,8 +13,13 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardOpenOption
 import java.time.Instant
+import java.util.Collections
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.atomic.AtomicInteger
 
 object RuleSetStatus {
     const val READY = "ready"
@@ -62,11 +68,15 @@ class RuleSetManager(
     private val client: OkHttpClient? = null,
     private val defaultBaseUrl: String = DEFAULT_BASE_URL,
     private val userAgent: String = RULE_SET_USER_AGENT,
+    private val localProxyPortsProvider: () -> List<Int> = { discoverLocalProxyPorts(coreDirectory) },
 ) {
     // Local-only operations (scan/count) must not construct an HTTP client.
+    // Rule sets use a dedicated short-timeout client rather than the 60s sync client.
     private val httpClientDelegate = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
-        client ?: HttpClients.defaultClient()
+        client ?: HttpClients.ruleSetClient()
     }
+    private val proxyClients = java.util.concurrent.ConcurrentHashMap<Int, OkHttpClient>()
+    private val activeCalls = Collections.synchronizedSet(mutableSetOf<Call>())
     private val httpClient: OkHttpClient get() = httpClientDelegate.value
 
     /** Test/diagnostic hook: whether the lazy network client has been materialized. */
@@ -226,6 +236,15 @@ class RuleSetManager(
             if (isNonEmptyFile(activeJson)) {
                 return RuleSetAcquireResult(safeName, RuleSetOutcome.PRESENT, activeJson.toAbsolutePath().normalize(), RuleSetFormat.SOURCE)
             }
+            // Already queued in .pending/: do not re-download on repeated repair passes.
+            val pendingSrs = pendingDirectory.resolve(srsName)
+            if (isNonEmptyFile(pendingSrs)) {
+                return RuleSetAcquireResult(safeName, RuleSetOutcome.PENDING, pendingSrs.toAbsolutePath().normalize(), RuleSetFormat.BINARY)
+            }
+            val pendingJson = pendingDirectory.resolve(jsonName)
+            if (isNonEmptyFile(pendingJson)) {
+                return RuleSetAcquireResult(safeName, RuleSetOutcome.PENDING, pendingJson.toAbsolutePath().normalize(), RuleSetFormat.SOURCE)
+            }
         }
 
         val builtJsonUrl = buildUrl(baseUrl, jsonName)
@@ -289,8 +308,13 @@ class RuleSetManager(
         activeConfigPath: Path? = coreDirectory.resolve("config.json").takeIf { Files.isRegularFile(it) },
         enablePreMixin: Boolean = true,
         enablePostMixin: Boolean = true,
+        force: Boolean = true,
+        onlyMissing: Boolean = false,
+        onlyUpdatable: Boolean = true,
+        parallelism: Int = DOWNLOAD_PARALLELISM,
+        onProgress: ((completed: Int, total: Int) -> Unit)? = null,
     ): List<RuleSetAcquireResult> {
-        val results = ArrayList<RuleSetAcquireResult>()
+        val targets = ArrayList<String>()
         val handled = HashSet<String>()
         for (info in scan(
             activeConfigPath = activeConfigPath,
@@ -298,12 +322,82 @@ class RuleSetManager(
             enablePostMixin = enablePostMixin,
             baseUrl = baseUrl,
         )) {
-            if (!info.isUpdatable) continue
+            if (onlyMissing && info.status != RuleSetStatus.MISSING) continue
+            if (onlyUpdatable && !info.isUpdatable) continue
             val key = logicalKey(info.fileName).lowercase(Locale.ROOT)
-            if (!handled.add(key)) continue
-            results.add(acquireRuleSet(info.fileName, coreRunning = coreRunning, force = true, baseUrl = baseUrl))
+            if (handled.add(key)) targets.add(info.fileName)
         }
-        return results
+        if (targets.isEmpty()) {
+            onProgress?.invoke(0, 0)
+            return emptyList()
+        }
+
+        val total = targets.size
+        val doneCount = AtomicInteger(0)
+        onProgress?.invoke(0, total)
+        val results = Collections.synchronizedList(ArrayList<RuleSetAcquireResult>())
+        val pool = newDownloadPool(parallelism)
+        try {
+            val futures = ArrayList<Future<*>>()
+            for (fileName in targets) {
+                futures.add(pool.submit {
+                    try {
+                        val r = acquireRuleSet(fileName, coreRunning = coreRunning, force = force, baseUrl = baseUrl)
+                        results.add(r)
+                    } catch (error: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                    } catch (error: Exception) {
+                        results.add(failed(fileName, error.message ?: error.javaClass.simpleName))
+                    } finally {
+                        onProgress?.invoke(doneCount.incrementAndGet(), total)
+                    }
+                    Unit
+                })
+            }
+            for (f in futures) f.get()
+        } catch (_: Exception) {
+            // Pool shutdown below cancels unfinished futures; partial results are kept.
+        } finally {
+            shutdownPool(pool)
+            cancelActiveCalls()
+        }
+        return targets.mapNotNull { target ->
+            val cat = getCategory(target)
+            val nameKey = if (cat.isNotEmpty()) "managed:" + bareName(target).lowercase(Locale.ROOT) else "file:" + target.lowercase(Locale.ROOT)
+            results.firstOrNull {
+                val ic = getCategory(it.fileName)
+                val iKey = if (ic.isNotEmpty()) "managed:" + bareName(it.fileName).lowercase(Locale.ROOT) else "file:" + it.fileName.lowercase(Locale.ROOT)
+                iKey == nameKey
+            }
+        }
+    }
+
+    /** Cancels in-flight HTTP calls so caller threads unblock promptly. */
+    fun cancelInFlight() {
+        cancelActiveCalls()
+    }
+
+    private fun cancelActiveCalls() {
+        val snapshot = synchronized(activeCalls) { activeCalls.toList() }
+        for (call in snapshot) runCatching { call.cancel() }
+        synchronized(activeCalls) { activeCalls.clear() }
+    }
+
+    private fun newDownloadPool(parallelism: Int): ExecutorService {
+        val n = parallelism.coerceIn(1, 8)
+        val counter = AtomicInteger(1)
+        return Executors.newFixedThreadPool(n) { runnable ->
+            Thread(runnable, "singboxmd-rs-dl-" + counter.getAndIncrement()).apply { isDaemon = true }
+        }
+    }
+
+    private fun shutdownPool(pool: ExecutorService) {
+        pool.shutdownNow()
+        try {
+            pool.awaitTermination(2, java.util.concurrent.TimeUnit.SECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
     }
 
     /**
@@ -435,30 +529,68 @@ class RuleSetManager(
 
     private fun downloadWithMirror(url: String): ByteArray {
         val mirror = mirrorUrlFor(url)
-        return try {
-            download(url)
-        } catch (error: IOException) {
-            // Only a direct 404 means the managed resource is absent upstream; 429/5xx
-            // and transport/empty-body failures may fall back to the jsDelivr mirror.
-            if (mirror == null || (error is RuleSetHttpException && error.code == 404)) throw error
-            try {
-                download(mirror)
-            } catch (mirrorError: IOException) {
-                throw IOException(
-                    "直连失败（${error.message ?: "网络错误"}）；镜像失败（${mirrorError.message ?: "网络错误"}）",
-                    error,
-                )
+        // When an external client is injected (tests/custom callers), keep exact legacy request sequence.
+        if (client != null) {
+            return try {
+                download(url, httpClient)
+            } catch (error: IOException) {
+                if (mirror == null || (error is RuleSetHttpException && error.code == 404)) throw error
+                try {
+                    download(mirror, httpClient)
+                } catch (mirrorError: IOException) {
+                    throw IOException(
+                        "直连失败（${error.message ?: "网络错误"}）；镜像失败（${mirrorError.message ?: "网络错误"}）",
+                        error,
+                    )
+                }
             }
         }
+
+        var lastError: IOException? = null
+        try {
+            return download(url, httpClient)
+        } catch (error: IOException) {
+            lastError = error
+            if (mirror != null && (error !is RuleSetHttpException || error.code != 404)) {
+                try {
+                    return download(mirror, httpClient)
+                } catch (mirrorError: IOException) {
+                    lastError = IOException(
+                        "直连失败（${error.message ?: "网络错误"}）；镜像失败（${mirrorError.message ?: "网络错误"}）",
+                        error,
+                    )
+                }
+            }
+        }
+
+        // Fallback to a locally listening mixed/HTTP proxy port exposed by sing-box.
+        for (port in localProxyPortsProvider().distinct()) {
+            if (port !in 1024..65535) continue
+            val proxied = proxyClients.getOrPut(port) { HttpClients.ruleSetClient(HttpClients.httpProxy(port)) }
+            for (candidate in listOfNotNull(url, mirror).distinct()) {
+                try {
+                    return download(candidate, proxied)
+                } catch (proxyError: IOException) {
+                    lastError = proxyError
+                }
+            }
+        }
+        throw lastError ?: IOException("规则集下载失败")
     }
 
-    private fun download(url: String): ByteArray {
+    private fun download(url: String, httpClient: OkHttpClient): ByteArray {
         val request = Request.Builder().url(url).header("User-Agent", userAgent).get().build()
-        httpClient.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) throw RuleSetHttpException(response.code, url)
-            val bytes = BoundedIo.readResponse(response, MAX_RULESET_RESPONSE_BYTES, "规则集响应")
-            if (bytes.isEmpty()) throw RuleSetEmptyBodyException(url)
-            return bytes
+        val call = httpClient.newCall(request)
+        synchronized(activeCalls) { activeCalls.add(call) }
+        try {
+            call.execute().use { response ->
+                if (!response.isSuccessful) throw RuleSetHttpException(response.code, url)
+                val bytes = BoundedIo.readResponse(response, MAX_RULESET_RESPONSE_BYTES, "规则集响应")
+                if (bytes.isEmpty()) throw RuleSetEmptyBodyException(url)
+                return bytes
+            }
+        } finally {
+            synchronized(activeCalls) { activeCalls.remove(call) }
         }
     }
 
@@ -523,6 +655,38 @@ class RuleSetManager(
         const val RULE_SET_USER_AGENT: String = "SingBoxWinUI"
         const val PENDING_DIRECTORY_NAME: String = ".pending"
         const val MAX_RULESET_RESPONSE_BYTES: Int = 32 * 1024 * 1024
+        const val DOWNLOAD_PARALLELISM: Int = 4
+
+        /**
+         * Candidate local mixed/HTTP inbound ports from running_config.json.
+         * Tried only when both direct source and mirror fail on the default client.
+         */
+        fun discoverLocalProxyPorts(coreDirectory: Path): List<Int> {
+            val ports = LinkedHashSet<Int>()
+            try {
+                val running = coreDirectory.resolve("running_config.json")
+                if (Files.isRegularFile(running)) {
+                    val root = RelaxedJson.parseToJsonElement(FileSupport.readText(running)) as? JsonObject
+                    val inbounds = root?.get("inbounds") as? JsonArray
+                    if (inbounds != null) {
+                        for (entry in inbounds) {
+                            val obj = entry as? JsonObject ?: continue
+                            val type = (obj["type"] as? JsonPrimitive)?.content?.lowercase(Locale.ROOT)
+                            val listen = (obj["listen"] as? JsonPrimitive)?.content
+                            if ((type == "mixed" || type == "http") &&
+                                (listen.isNullOrEmpty() || listen == "127.0.0.1" || listen == "0.0.0.0" || listen == "::")
+                            ) {
+                                val port = (obj["listen_port"] as? JsonPrimitive)?.content?.toIntOrNull()
+                                if (port != null && port in 1024..65535) ports.add(port)
+                            }
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                // Advisory port discovery; ignore unreadable configs.
+            }
+            return ports.toList()
+        }
 
         private fun stringValue(element: Any?): String? =
             (element as? JsonPrimitive)?.takeIf { it.isString }?.content

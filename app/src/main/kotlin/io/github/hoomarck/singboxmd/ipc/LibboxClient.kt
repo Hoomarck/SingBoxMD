@@ -55,6 +55,7 @@ class LibboxClient internal constructor(
         reconnectDelaysMs = reconnectDelaysMs,
         statusIntervalNanos = statusIntervalNanos,
         logCapacity = logCapacity,
+        processMarker = CoreProcessMarker.forContext(context),
     )
 
     private val settingsStore = AppSettingsAstStore(filesDir)
@@ -107,7 +108,7 @@ class LibboxClient internal constructor(
     private var lastCommandError: String? = null
 
     @Volatile
-    private var lastReloadRequestAtNanos: Long? = null
+    private var lastCoreTransitionAtNanos: Long? = null
 
     /**
      * A command-stream disconnect caused by the core hot-reloading (or another
@@ -125,9 +126,9 @@ class LibboxClient internal constructor(
 
     private fun isExpectedTransientCancelation(message: String): Boolean {
         if (!isTransientIpcCancelation(message)) return false
-        val reloadAt = lastReloadRequestAtNanos
-        val reloading = reloadAt != null &&
-            (System.nanoTime() - reloadAt) in 0..RELOAD_TRANSIENT_WINDOW_NANOS
+        val transitionAt = lastCoreTransitionAtNanos
+        val reloading = transitionAt != null &&
+            (System.nanoTime() - transitionAt) in 0..CORE_TRANSITION_TRANSIENT_WINDOW_NANOS
         val coreAlive = runCatching { processMarker.isRunning() }.getOrDefault(false)
         return reloading || coreAlive
     }
@@ -341,6 +342,8 @@ class LibboxClient internal constructor(
             _lastError.value = VPN_PERMISSION_REQUIRED
             return false
         }
+        lastCoreTransitionAtNanos = System.nanoTime()
+        clearTransientIpcError()
         _lastError.value = null
         scope.launch {
             try {
@@ -355,6 +358,7 @@ class LibboxClient internal constructor(
     }
 
     fun stopCore() {
+        lastCoreTransitionAtNanos = null
         scope.launch {
             runCatching { runtimeBridge.stopCoreService() }
                 .onFailure { _lastError.value = it.message ?: "stop core failed" }
@@ -364,7 +368,7 @@ class LibboxClient internal constructor(
 
     /** Rebuilds running_config.json in :bg and asks CommandServer to hot-switch it. */
     fun reloadCore() {
-        lastReloadRequestAtNanos = System.nanoTime()
+        lastCoreTransitionAtNanos = System.nanoTime()
         // A fresh explicit reload supersedes an earlier transient cancellation notice.
         clearTransientIpcError()
         scope.launch {
@@ -523,7 +527,7 @@ class LibboxClient internal constructor(
     }
 
     companion object {
-        private const val RELOAD_TRANSIENT_WINDOW_NANOS: Long = 15_000_000_000L
+        private const val CORE_TRANSITION_TRANSIENT_WINDOW_NANOS: Long = 15_000_000_000L
         const val VPN_PERMISSION_REQUIRED: String = "VPN_PERMISSION_REQUIRED"
         const val DEFAULT_STATUS_INTERVAL_NANOS: Long = 1_000_000_000L
         val DEFAULT_RECONNECT_DELAYS_MS: List<Long> = listOf(250L, 500L, 1_000L, 2_000L, 4_000L)

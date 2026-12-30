@@ -20,7 +20,7 @@ import io.github.hoomarck.singboxmd.ipc.CoreProcessMarker
  * VpnService.prepare() while listening or refreshing state.
  */
 class SingboxMdTileService : TileService() {
-    private val marker by lazy { CoreProcessMarker(filesDir.toPath()) }
+    private val marker by lazy { CoreProcessMarker.forContext(this) }
 
     override fun onStartListening() {
         super.onStartListening()

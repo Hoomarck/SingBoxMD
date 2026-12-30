@@ -408,6 +408,12 @@
     <string name="notice_rules_none_missing">沒有缺失的規則集</string>
     <string name="notice_rules_action_failed">更新規則集失敗</string>
     <string name="notice_rules_updated">規則集處理完成：成功 %1$d/%2$d，待生效 %3$d</string>
+    <string name="notice_rules_task_cancelled">已取消規則集任務</string>
+    <string name="notice_rules_custom_missing_manual">另有 %1$d 個本機自訂規則集需手動匯入：%2$s</string>
+    <string name="rules_auto_update_title">規則集自動更新</string>
+    <string name="rules_auto_update_supporting">開啟後僅在 Wi-Fi 下依目前訂閱更新週期自動檢查更新（預設 24 小時）；執行中更新先寫入待生效佇列</string>
+    <string name="rules_progress_label">正在處理規則集：%1$d / %2$d</string>
+    <string name="action_cancel_rules_task">取消任務</string>
     <string name="notice_webdav_url_missing">請先填寫 WebDAV 伺服器位址</string>
     <string name="notice_webdav_connected_existing">WebDAV 連線成功，雲端已有備份</string>
     <string name="notice_webdav_connected_empty">WebDAV 連線成功，雲端尚無備份</string>
@@ -416,7 +422,7 @@
     <string name="notice_backup_uploaded">已上傳雲端備份（修訂 %1$d，%2$s）</string>
     <string name="notice_backup_up_to_date">雲端與本機一致，無須上傳</string>
     <string name="notice_backup_failed">備份失敗</string>
-    <string name="notice_restore_done">已恢復 %1$d 個檔案，處理 %2$d 個缺失規則集</string>
+    <string name="notice_restore_done">已恢復 %1$d 個檔案，設定已生效；缺失規則集將在背景繼續補齊</string>
     <string name="notice_restore_failed">恢復失敗</string>
     <string name="notice_backup_exported">已匯出本機備份（%1$s）</string>
     <string name="notice_backup_export_failed">匯出本機備份失敗</string>

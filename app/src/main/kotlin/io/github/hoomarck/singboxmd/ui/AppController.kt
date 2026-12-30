@@ -5,6 +5,8 @@ import android.content.ComponentName
 import android.content.ContentResolver
 import android.content.Context
 import android.content.pm.ApplicationInfo
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.service.quicksettings.TileService
@@ -24,6 +26,8 @@ import io.github.hoomarck.singboxmd.coresync.RuleSetFileInfo
 import io.github.hoomarck.singboxmd.coresync.RuleSetManager
 import io.github.hoomarck.singboxmd.coresync.RuleSetOutcome
 import io.github.hoomarck.singboxmd.coresync.RuleSetStatus
+import java.time.Instant
+import java.time.OffsetDateTime
 import io.github.hoomarck.singboxmd.coresync.ThemeSeedPreset
 import io.github.hoomarck.singboxmd.coresync.TunStackMode
 import io.github.hoomarck.singboxmd.coresync.WebDavEndpoint
@@ -65,6 +69,8 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
 import okhttp3.OkHttpClient
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
@@ -94,7 +100,7 @@ class AppController internal constructor(
     private val coreDirectory: Path,
     private val astStore: AppSettingsAstStore = AppSettingsAstStore(coreDirectory),
     private val androidStore: AndroidSettingsStore = AndroidSettingsStore(coreDirectory),
-    private val marker: CoreProcessMarker = CoreProcessMarker(coreDirectory),
+    private val marker: CoreProcessMarker = appContext?.let { CoreProcessMarker.forContext(it) } ?: CoreProcessMarker(coreDirectory),
     val client: LibboxClient,
     private val runBackgroundInit: Boolean = true,
     private val connectivityChecker: ConnectivityChecker = ConnectivityCheckService(coreDirectory),
@@ -110,6 +116,7 @@ class AppController internal constructor(
         appContext = application.applicationContext,
         coreDirectory = application.applicationContext.filesDir.toPath(),
         client = LibboxClient(application.applicationContext),
+        marker = CoreProcessMarker.forContext(application.applicationContext),
         appVersion = installedAppVersion(application),
     )
 
@@ -146,8 +153,9 @@ class AppController internal constructor(
         }
     }
 
+    /** Rule sets use their own short-timeout client (not the 60s sync/WebDAV client). */
     private fun newRuleSetManager(defaultBaseUrl: String = RuleSetManager.DEFAULT_BASE_URL): RuleSetManager =
-        RuleSetManager(coreDirectory, client = sharedHttpClient, defaultBaseUrl = defaultBaseUrl)
+        RuleSetManager(coreDirectory, defaultBaseUrl = defaultBaseUrl)
 
     private fun newBackupManager(): BackupRestoreManager =
         BackupRestoreManager(coreDirectory, client = sharedHttpClient)
@@ -198,6 +206,16 @@ class AppController internal constructor(
 
     private val _ruleBusy = MutableStateFlow(false)
     val ruleBusy = _ruleBusy.asStateFlow()
+
+    private val _ruleProgress = MutableStateFlow<RuleProgressUi?>(null)
+    val ruleProgress = _ruleProgress.asStateFlow()
+
+    @Volatile
+    private var activeRuleManager: RuleSetManager? = null
+    private var ruleActionJob: Job? = null
+    private val ruleJobLock = Any()
+
+    private val lastDueRuleSetUpdateAtMs = AtomicLong(0L)
 
     private val _syncState = MutableStateFlow<SyncState?>(null)
     val syncState = _syncState.asStateFlow()
@@ -250,6 +268,9 @@ class AppController internal constructor(
     private val _coreRequested = MutableStateFlow(false)
     @Volatile
     private var stopRequested: Boolean = false
+    @Volatile
+    private var coreStartRequestedAtNanos: Long? = null
+    private var consecutiveMarkerMisses: Int = 0
     private val _markerRunning = MutableStateFlow(runCatching { marker.isRunning() }.getOrDefault(false))
     private val _running = MutableStateFlow(runCatching { marker.isRunning() }.getOrDefault(false))
     val running = _running.asStateFlow()
@@ -274,13 +295,23 @@ class AppController internal constructor(
             // the service marker warm so notification-initiated starts are noticed.
             scope.launch {
                 client.connection.collectLatest { state ->
+                    val marked = runCatching { marker.isRunning() }.getOrDefault(false)
+                    val protecting = isCoreStartProtecting()
                     if (state == CoreConnectionState.CONNECTED) {
-                        _coreRequested.value = false
+                        consecutiveMarkerMisses = 0
+                        if (marked) {
+                            coreStartRequestedAtNanos = null
+                            _markerRunning.value = true
+                        }
+                        if (marked || !protecting) {
+                            _coreRequested.value = false
+                        }
                         loadRuntimeOrder()
                     }
-                    val marked = runCatching { marker.isRunning() }.getOrDefault(false)
                     if (state == CoreConnectionState.DISCONNECTED && !marked && hasActiveVpnState()) {
-                        abandonVpnSession()
+                        val startProtectionActive = protecting && !stopRequested &&
+                            runCatching { marker.readFailure() }.getOrNull().isNullOrBlank()
+                        if (!startProtectionActive) abandonVpnSession()
                     } else {
                         recomputeRunning()
                     }
@@ -307,6 +338,7 @@ class AppController internal constructor(
             refreshProfiles()
             refreshSyncState()
             maybeAutoUpdateDueProfiles()
+            maybeAutoUpdateRuleSets()
             maybeAutoCheckAppUpdate()
         }
     }
@@ -355,21 +387,29 @@ class AppController internal constructor(
             }
             return
         }
+        if (marked) consecutiveMarkerMisses = 0 else consecutiveMarkerMisses++
+        val explicitClear = marker.isExplicitlyCleared()
+        val ipcConnected = client.connection.value == CoreConnectionState.CONNECTED
+        val confirmedMiss = explicitClear || (!ipcConnected && consecutiveMarkerMisses >= 2)
         if (marked != _markerRunning.value) {
             val wasRunning = _markerRunning.value
-            _markerRunning.value = marked
             if (wasRunning && !marked) {
-                // The marker was live on the previous tick. If the VPN goes away
-                // outside our explicit stop flow, drop the IPC session as well.
-                abandonVpnSession()
+                // Explicit marker removal means STOP/onRevoke; an existing
+                // marker with a transient probe failure only counts once IPC
+                // is also down for two consecutive ticks.
+                if (confirmedMiss) abandonVpnSession() else recomputeRunning()
             } else {
+                _markerRunning.value = marked
                 recomputeRunning()
             }
+        } else {
+            recomputeRunning()
         }
     }
 
     @Synchronized
     private fun abandonVpnSession() {
+        coreStartRequestedAtNanos = null
         cancelConnectivityCheck(resetProxy = true)
         client.disconnect()
         _coreRequested.value = false
@@ -384,10 +424,13 @@ class AppController internal constructor(
             foreground = true
             // Detect a revoke that happened while backgrounded before opening IPC.
             val marked = runCatching { marker.isRunning() }.getOrDefault(false)
-            if (!marked && hasActiveVpnState()) {
+            if (marked) consecutiveMarkerMisses = 0 else consecutiveMarkerMisses++
+            val explicitClear = marker.isExplicitlyCleared()
+            val ipcConnected = client.connection.value == CoreConnectionState.CONNECTED
+            if (!marked && hasActiveVpnState() && (explicitClear || (!ipcConnected && consecutiveMarkerMisses >= 2))) {
                 abandonVpnSession()
             } else if (!stopRequested) {
-                _markerRunning.value = marked
+                if (marked || !hasActiveVpnState()) _markerRunning.value = marked
                 recomputeRunning()
             }
         }
@@ -397,7 +440,10 @@ class AppController internal constructor(
             synchronized(lifecycleLock) {
                 if (!foreground) return@synchronized
                 val marked = runCatching { marker.isRunning() }.getOrDefault(false)
-                if (!marked && hasActiveVpnState()) {
+                if (marked) consecutiveMarkerMisses = 0 else consecutiveMarkerMisses++
+                val explicitClear = marker.isExplicitlyCleared()
+                val ipcConnected = client.connection.value == CoreConnectionState.CONNECTED
+                if (!marked && hasActiveVpnState() && (explicitClear || (!ipcConnected && consecutiveMarkerMisses >= 2))) {
                     abandonVpnSession()
                     return@synchronized
                 }
@@ -406,7 +452,7 @@ class AppController internal constructor(
                         stopRequested = false
                         _markerRunning.value = false
                     }
-                } else {
+                } else if (marked || !hasActiveVpnState()) {
                     _markerRunning.value = marked
                 }
                 if ((!stopRequested && marked) || _coreRequested.value) client.connect()
@@ -417,6 +463,7 @@ class AppController internal constructor(
         refreshRuleSets()
         refreshSyncState()
         maybeAutoUpdateDueProfiles()
+        maybeAutoUpdateRuleSets()
     }
 
     /** Call from Activity.onStop. The VPN keeps running in :bg; only the UI IPC closes. */
@@ -432,14 +479,27 @@ class AppController internal constructor(
      * Called only after Android VPN consent and notification permission flow.
      * Returns false if the runtime still reports that consent is missing.
      */
+    private fun isCoreStartProtecting(): Boolean {
+        if (stopRequested) return false
+        val requestedAt = coreStartRequestedAtNanos ?: return false
+        val elapsed = System.nanoTime() - requestedAt
+        if (elapsed !in 0..CORE_START_PROTECTION_WINDOW_NANOS) {
+            coreStartRequestedAtNanos = null
+            return false
+        }
+        return true
+    }
+
     fun startCore(): Boolean {
         stopRequested = false
+        coreStartRequestedAtNanos = System.nanoTime()
         _coreRequested.value = true
         recomputeRunning()
         // A new explicit start must not inherit an old :bg failure.
         runCatching { marker.clearFailure() }
         val started = client.startCore()
         if (!started) {
+            coreStartRequestedAtNanos = null
             _coreRequested.value = false
             recomputeRunning()
             if (client.lastError.value == LibboxClient.VPN_PERMISSION_REQUIRED) {
@@ -454,13 +514,18 @@ class AppController internal constructor(
                 delay(500L)
                 if (stopRequested) return@launch
                 if (!stopRequested && runCatching { marker.isRunning() }.getOrDefault(false)) {
+                    coreStartRequestedAtNanos = null
                     _markerRunning.value = true
                     recomputeRunning()
+                    if (client.connection.value == CoreConnectionState.DISCONNECTED) {
+                        client.connect()
+                    }
                     loadRuntimeOrder()
                     return@launch
                 }
                 val failure = runCatching { marker.readFailure() }.getOrNull()
                 if (!failure.isNullOrBlank()) {
+                    coreStartRequestedAtNanos = null
                     _coreRequested.value = false
                     if (!runCatching { marker.isRunning() }.getOrDefault(false)) _markerRunning.value = false
                     recomputeRunning()
@@ -470,6 +535,7 @@ class AppController internal constructor(
                     return@launch
                 }
             }
+            coreStartRequestedAtNanos = null
             if (client.connection.value != CoreConnectionState.CONNECTED) {
                 _coreRequested.value = false
                 if (!runCatching { marker.isRunning() }.getOrDefault(false)) _markerRunning.value = false
@@ -481,6 +547,7 @@ class AppController internal constructor(
     }
 
     fun stopCore() {
+        coreStartRequestedAtNanos = null
         cancelConnectivityCheck(resetProxy = true)
         _coreRequested.value = false
         stopRequested = true
@@ -718,6 +785,22 @@ class AppController internal constructor(
     fun setEnableIpv6(enabled: Boolean) {
         _shared.value = _shared.value.copy(enableIpv6 = enabled)
         launchSharedPatch(mapOf("EnableIpv6" to JsonPrimitive(enabled)), requiresReload = true)
+    }
+
+    fun setAutoUpdateRuleSets(enabled: Boolean) {
+        _shared.value = _shared.value.copy(autoUpdateRuleSets = enabled)
+        if (enabled) {
+            // Persist first so disk-based checks see the new value, then run the Wi-Fi gate.
+            scope.launch {
+                settingsMutex.withLock {
+                    runCatching { persistSharedPatchLocked(mapOf("AutoUpdateRuleSets" to JsonPrimitive(true))) }
+                }
+                lastDueRuleSetUpdateAtMs.set(0L)
+                maybeAutoUpdateRuleSets()
+            }
+        } else {
+            launchSharedPatch(mapOf("AutoUpdateRuleSets" to JsonPrimitive(false)), requiresReload = false)
+        }
     }
 
     fun setMixinEnabled(kind: MixinKind, enabled: Boolean) {
@@ -1353,73 +1436,300 @@ class AppController internal constructor(
     }
 
     fun repairMissingRuleSets() {
-        scope.launch {
-            ruleMutex.withLock {
-                _ruleBusy.value = true
-                try {
-                    val baseUrl = currentRuleSetBaseUrl()
-                    val manager = newRuleSetManager(defaultBaseUrl = baseUrl)
-                    val missing = refreshRulesLocked(manager).filter { it.status == RuleSetStatus.MISSING }
-                    if (missing.isEmpty()) {
-                        emit(UiNotice(R.string.notice_rules_none_missing))
-                        return@withLock
-                    }
-                    val results = missing.map {
-                        manager.acquireRuleSet(
-                            it.fileName,
-                            coreRunning = _running.value,
-                            force = false,
-                            baseUrl = baseUrl,
-                        )
-                    }
-                    finishRuleActionLocked(results)
-                } catch (error: Exception) {
-                    emit(UiNotice(R.string.notice_rules_action_failed, detail = error.message))
-                } finally {
-                    _ruleBusy.value = false
-                }
-            }
+        launchRuleTask { manager, job ->
+            repairMissingWithManager(manager, job, notifyWhenNothingMissing = true)
         }
     }
 
     fun updateAllRuleSets() {
-        scope.launch {
+        launchRuleTask { manager, job ->
             ruleMutex.withLock {
+                if (!job.isActive) return@withLock
+                val baseUrl = currentRuleSetBaseUrl()
+                val shared = _shared.value
+                val activePath = activeProfilePathForRules()
+                refreshRulesLocked(manager)
                 _ruleBusy.value = true
-                try {
-                    val baseUrl = currentRuleSetBaseUrl()
-                    val shared = _shared.value
-                    val manager = newRuleSetManager(defaultBaseUrl = baseUrl)
-                    val activePath = activeProfilePathForRules()
-                    refreshRulesLocked(manager)
-                    val results = manager.updateAll(
+                val results = try {
+                    manager.updateAll(
                         coreRunning = _running.value,
                         baseUrl = baseUrl,
                         activeConfigPath = activePath,
                         enablePreMixin = shared.enablePreMixin,
                         enablePostMixin = shared.enablePostMixin,
+                        force = true,
+                        parallelism = RuleSetManager.DOWNLOAD_PARALLELISM,
+                        onProgress = { done, total -> _ruleProgress.value = RuleProgressUi(done, total) },
                     )
-                    finishRuleActionLocked(results)
-                } catch (error: Exception) {
-                    emit(UiNotice(R.string.notice_rules_action_failed, detail = error.message))
                 } finally {
                     _ruleBusy.value = false
+                }
+                if (job.isActive) {
+                    finishRuleActionLocked(results, cancelled = !job.isActive)
                 }
             }
         }
     }
 
-    private fun finishRuleActionLocked(results: List<RuleSetAcquireResult>) {
-        val manager = newRuleSetManager()
-        refreshRulesLocked(manager)
+    private fun launchRuleTask(
+        onStart: suspend () -> Unit = {},
+        block: suspend (RuleSetManager, Job) -> Unit,
+    ): Job {
+        var createdManager: RuleSetManager? = null
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val job = coroutineContext[Job] ?: error("missing job")
+                if (!job.isActive) return@launch
+                onStart()
+                if (!job.isActive) return@launch
+                val manager = newRuleSetManager(currentRuleSetBaseUrl())
+                createdManager = manager
+                activeRuleManager = manager
+                block(manager, job)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (error: Exception) {
+                emit(UiNotice(R.string.notice_rules_action_failed, detail = error.message))
+            } finally {
+                synchronized(ruleJobLock) {
+                    if (activeRuleManager === createdManager) activeRuleManager = null
+                }
+                if (ruleActionJob === coroutineContext[Job]) {
+                    _ruleBusy.value = false
+                    _ruleProgress.value = null
+                }
+                refreshRulesSafely()
+            }
+        }
+        synchronized(ruleJobLock) {
+            if (ruleActionJob?.isActive == true) return job // another rule task is already running
+            ruleActionJob = job
+            job.start()
+        }
+        return job
+    }
+
+    private suspend fun repairMissingWithManager(
+        manager: RuleSetManager,
+        job: Job,
+        notifyWhenNothingMissing: Boolean = false,
+    ): Boolean {
+        return ruleMutex.withLock {
+            if (!job.isActive) return@withLock false
+            val baseUrl = currentRuleSetBaseUrl()
+            val shared = _shared.value
+            val activePath = activeProfilePathForRules()
+            val scanned = manager.scan(
+                activeConfigPath = activePath,
+                enablePreMixin = shared.enablePreMixin,
+                enablePostMixin = shared.enablePostMixin,
+                includeRunningConfig = false,
+                baseUrl = baseUrl,
+            )
+            _rules.value = scanned
+            val missingManaged = scanned.filter { it.status == RuleSetStatus.MISSING && it.isUpdatable }
+            val missingCustom = scanned.filter { it.status == RuleSetStatus.MISSING && !it.isUpdatable }.map { it.fileName }
+            if (missingManaged.isEmpty()) {
+                if (notifyWhenNothingMissing && job.isActive) {
+                    if (missingCustom.isNotEmpty()) {
+                        emit(UiNotice(R.string.notice_rules_custom_missing_manual, listOf(missingCustom.size, missingCustom.take(3).joinToString("、"))))
+                    } else {
+                        emit(UiNotice(R.string.notice_rules_none_missing))
+                    }
+                }
+                return@withLock true
+            }
+            _ruleBusy.value = true
+            val results = try {
+                manager.updateAll(
+                    coreRunning = _running.value,
+                    baseUrl = baseUrl,
+                    activeConfigPath = activePath,
+                    enablePreMixin = shared.enablePreMixin,
+                    enablePostMixin = shared.enablePostMixin,
+                    force = false,
+                    onlyMissing = true,
+                    onlyUpdatable = true,
+                    parallelism = RuleSetManager.DOWNLOAD_PARALLELISM,
+                    onProgress = { done, total -> _ruleProgress.value = RuleProgressUi(done, total) },
+                )
+            } finally {
+                _ruleBusy.value = false
+            }
+            if (job.isActive) {
+                finishRuleActionLocked(results, cancelled = false, missingCustomNames = missingCustom)
+            }
+            job.isActive
+        }
+    }
+
+    fun cancelRuleSetTask() {
+        val running = synchronized(ruleJobLock) { ruleActionJob }
+        runCatching { activeRuleManager?.cancelInFlight() }
+        running?.cancel()
+        _ruleBusy.value = false
+        _ruleProgress.value = null
+        emit(UiNotice(R.string.notice_rules_task_cancelled))
+    }
+
+    private fun finishRuleActionLocked(
+        results: List<RuleSetAcquireResult>,
+        cancelled: Boolean = false,
+        missingCustomNames: List<String> = emptyList(),
+    ) {
+        refreshRulesSafely()
         val succeeded = results.count { it.succeeded }
         val pending = results.count { it.outcome == RuleSetOutcome.PENDING }
         val failures = results.filterNot { it.succeeded }
         if (pending > 0 && _running.value) _reloadNeeded.value = true
-        val detail = failures.take(3).joinToString("; ") { result ->
-            "${result.fileName}: ${result.error ?: result.outcome.name.lowercase(Locale.ROOT)}"
-        }.ifBlank { null }
-        emit(UiNotice(R.string.notice_rules_updated, listOf(succeeded, results.size, pending), detail))
+        val detailParts = ArrayList<String>()
+        failures.take(3).forEach { result ->
+            detailParts.add("${result.fileName}: ${result.error ?: result.outcome.name.lowercase(Locale.ROOT)}")
+        }
+        if (missingCustomNames.isNotEmpty()) {
+            emit(UiNotice(
+                R.string.notice_rules_custom_missing_manual,
+                listOf(missingCustomNames.size, missingCustomNames.take(3).joinToString("、")),
+            ))
+        }
+        if (cancelled) {
+            emit(UiNotice(R.string.notice_rules_task_cancelled))
+            return
+        }
+        if (results.isNotEmpty()) {
+            emit(UiNotice(R.string.notice_rules_updated, listOf(succeeded, results.size, pending), detailParts.joinToString("; ").ifBlank { null }))
+        }
+    }
+
+    /**
+     * Runs AFTER completeRestoreLocked so the user gets immediate restore
+     * confirmation without waiting on rule-set downloads. Uses a background
+     * rule task (progress + cancel available on the Rule Sets screen).
+     */
+    private fun schedulePostRestoreMissingRuleSets() {
+        launchRuleTask { manager, job ->
+            // Silent start after restore: only reports when done (or if failures/custom sets exist).
+            repairMissingWithManager(manager, job, notifyWhenNothingMissing = false)
+        }
+    }
+
+    private fun refreshRulesSafely() {
+        try {
+            refreshRulesLocked()
+        } catch (_: Exception) {
+            // Best-effort UI list refresh after rule tasks.
+        }
+    }
+
+    /**
+     * Auto-updates rule sets when enabled, on Wi-Fi only, and once the interval
+     * has elapsed. Interval follows the active/first remote profile's update
+     * interval (mirroring subscription auto-update); falls back to
+     * RuleSetUpdateIntervalHours (default 24h) when no remote profile sets one.
+     * Timestamp is persisted in a local-only file so app_settings.json and
+     * sharedHash are never touched.
+     */
+    fun maybeAutoUpdateRuleSets(forceIgnoreWifiForTest: Boolean = false) {
+        // Check Wi-Fi before consuming the throttle window so opening on mobile
+        // data does not suppress a subsequent Wi-Fi check for 5 minutes.
+        if (!forceIgnoreWifiForTest && !isOnWifi()) return
+        val nowMs = System.nanoTime() / 1_000_000L
+        val lastMs = lastDueRuleSetUpdateAtMs.get()
+        if (lastMs != 0L && nowMs - lastMs < DUE_PROFILE_UPDATE_INTERVAL_MS) return
+        if (!lastDueRuleSetUpdateAtMs.compareAndSet(lastMs, nowMs)) return
+        scope.launch {
+            try {
+                val sharedSettings = runCatching { astStore.readSharedSettings() }.getOrNull() ?: return@launch
+                val enabled = (sharedSettings["AutoUpdateRuleSets"] as? JsonPrimitive)?.booleanOrNull ?: true
+                if (!enabled) return@launch
+                if (!forceIgnoreWifiForTest && !isOnWifi()) return@launch
+
+                val intervalHours = resolveEffectiveRuleSetIntervalHours(sharedSettings)
+                val lastUpdateMs = readRuleSetLastUpdateMs()
+                val intervalMs = intervalHours.toLong().coerceAtLeast(1L) * 3_600_000L
+                if (lastUpdateMs > 0L && System.currentTimeMillis() - lastUpdateMs < intervalMs) return@launch
+                if (_ruleBusy.value || synchronized(ruleJobLock) { ruleActionJob?.isActive == true }) return@launch
+
+                // Run silently without user snackbar noise; .pending keeps running core untouched.
+                val job = launchRuleTask { manager, job ->
+                    ruleMutex.withLock {
+                        if (!job.isActive || (!forceIgnoreWifiForTest && !isOnWifi())) return@withLock
+                        val baseUrl = currentRuleSetBaseUrl()
+                        val shared = _shared.value
+                        val activePath = activeProfilePathForRules()
+                        _ruleBusy.value = true
+                        try {
+                            manager.updateAll(
+                                coreRunning = _running.value,
+                                baseUrl = baseUrl,
+                                activeConfigPath = activePath,
+                                enablePreMixin = shared.enablePreMixin,
+                                enablePostMixin = shared.enablePostMixin,
+                                force = true,
+                                parallelism = RuleSetManager.DOWNLOAD_PARALLELISM,
+                                onProgress = { done, total -> _ruleProgress.value = RuleProgressUi(done, total) },
+                            )
+                        } finally {
+                            _ruleBusy.value = false
+                        }
+                        writeRuleSetLastUpdateMs(System.currentTimeMillis())
+                        lastDueRuleSetUpdateAtMs.set(0L)
+                    }
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                // Background rule update never surfaces errors to foreground users.
+            }
+        }
+    }
+
+    internal fun resolveEffectiveRuleSetIntervalHoursForTest(): Int =
+        resolveEffectiveRuleSetIntervalHours(runCatching { astStore.readSharedSettings() }.getOrDefault(JsonObject(emptyMap())))
+
+    private fun resolveEffectiveRuleSetIntervalHours(settings: JsonObject): Int {
+        try {
+            val manager = ProfileManager(coreDirectory)
+            manager.load()
+            val profiles = manager.profiles
+            val activeId = settings["ActiveProfileId"] as? JsonPrimitive
+            val active = profiles.firstOrNull { it.id == activeId?.content && it.isRemote && it.updateIntervalMinutes > 0 }
+            val chosen = active ?: profiles.firstOrNull { it.isRemote && it.updateIntervalMinutes > 0 }
+            if (chosen != null) {
+                val hours = kotlin.math.ceil(chosen.updateIntervalMinutes / 60.0).toInt()
+                return hours.coerceIn(1, 8760)
+            }
+        } catch (_: Exception) {
+            // Fall back to shared RuleSetUpdateIntervalHours below.
+        }
+        val fallback = (settings["RuleSetUpdateIntervalHours"] as? JsonPrimitive)?.contentOrNull?.toDoubleOrNull()?.toInt() ?: 24
+        return fallback.coerceIn(1, 8760)
+    }
+
+    private val ruleSetTimestampFile: Path get() = coreDirectory.resolve(".rule_sets_last_update")
+
+    private fun readRuleSetLastUpdateMs(): Long {
+        return runCatching {
+            if (!Files.isRegularFile(ruleSetTimestampFile)) 0L
+            else Files.readAllBytes(ruleSetTimestampFile).toString(StandardCharsets.UTF_8).trim().toLongOrNull() ?: 0L
+        }.getOrDefault(0L)
+    }
+
+    private fun writeRuleSetLastUpdateMs(value: Long) {
+        runCatching {
+            Files.createDirectories(coreDirectory)
+            Files.write(ruleSetTimestampFile, value.toString().toByteArray(StandardCharsets.UTF_8))
+        }
+    }
+
+    private fun isOnWifi(): Boolean {
+        val ctx = appContext ?: return true // JVM tests inject local HTTP servers; allow by default.
+        return runCatching {
+            val cm = ctx.getSystemService(ConnectivityManager::class.java) ?: return@runCatching false
+            val network = cm.activeNetwork ?: return@runCatching false
+            val caps = cm.getNetworkCapabilities(network) ?: return@runCatching false
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+        }.getOrDefault(false)
     }
 
     // ------------------------------------------------------------------
@@ -1644,11 +1954,10 @@ class AppController internal constructor(
                     val manager = newBackupManager()
                     val result = manager.restoreFromWebDav(
                         endpoint = endpoint,
-                        repairMissingRuleSets = true,
-                        ruleSetManager = newRuleSetManager(),
-                        coreRunning = _running.value,
+                        repairMissingRuleSets = false,
                     )
-                    completeRestoreLocked(result.filesRestored, result.missingRuleSets.size, successRes)
+                    completeRestoreLocked(result.filesRestored, 0, successRes)
+                    schedulePostRestoreMissingRuleSets()
                 } catch (error: Exception) {
                     emit(UiNotice(R.string.notice_restore_failed, detail = error.message))
                 } finally {
@@ -1687,15 +1996,10 @@ class AppController internal constructor(
                     val manager = newBackupManager()
                     val result = manager.restore(
                         zipBytes = bytes,
-                        repairMissingRuleSets = true,
-                        ruleSetManager = newRuleSetManager(),
-                        coreRunning = _running.value,
+                        repairMissingRuleSets = false,
                     )
-                    completeRestoreLocked(
-                        result.filesRestored,
-                        result.missingRuleSets.size,
-                        R.string.notice_restore_done,
-                    )
+                    completeRestoreLocked(result.filesRestored, 0, R.string.notice_restore_done)
+                    schedulePostRestoreMissingRuleSets()
                 } catch (error: Exception) {
                     emit(UiNotice(R.string.notice_restore_failed, detail = error.message))
                 } finally {
@@ -1861,6 +2165,7 @@ class AppController internal constructor(
     }
 
     companion object {
+        private const val CORE_START_PROTECTION_WINDOW_NANOS: Long = 16_000_000_000L
         private const val CONNECTIVITY_AUTO_DELAY_MS = 1_200L
         private const val MAX_PROFILE_BYTES = 16 * 1024 * 1024
         private const val MAX_MIXIN_BYTES = 2 * 1024 * 1024

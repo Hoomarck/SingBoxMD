@@ -86,7 +86,9 @@ class ServiceNotification(private val service: SingboxMdVpnService) : CommandCli
         val text = service.getString(R.string.notification_connected)
         synchronized(lock) {
             lastRateText = ""
-            publishLocked(text)
+            // Re-assert foreground service binding in case a previous partial
+            // teardown or transient state dropped startForeground state.
+            startForegroundWith(text)
         }
     }
 
@@ -238,14 +240,17 @@ class ServiceNotification(private val service: SingboxMdVpnService) : CommandCli
      * superseded STOP leaves the notification for the newer START command.
      */
     fun close(stopForeground: Boolean = true) {
-        observing.set(false)
-        disconnectSignal?.complete(Unit)
-        rateLoopJob?.cancel()
-        rateLoopJob = null
-        val client = observer
-        observer = null
+        val client: CommandClient?
+        synchronized(lock) {
+            observing.set(false)
+            disconnectSignal?.complete(Unit)
+            rateLoopJob?.cancel()
+            rateLoopJob = null
+            client = observer
+            observer = null
+            scope.cancel()
+        }
         if (client != null) runCatching { client.disconnect() }
-        scope.cancel()
         synchronized(lock) {
             if (stopForeground) {
                 manager.cancel(NOTIFICATION_ID)

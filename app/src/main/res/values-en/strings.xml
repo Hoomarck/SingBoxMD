@@ -412,6 +412,12 @@
     <string name="notice_rules_none_missing">No missing rule sets</string>
     <string name="notice_rules_action_failed">Failed to update rule sets</string>
     <string name="notice_rules_updated" tools:ignore="PluralsCandidate">Rule sets processed: %1$d/%2$d succeeded, %3$d pending</string>
+    <string name="notice_rules_task_cancelled">Rule set task cancelled</string>
+    <string name="notice_rules_custom_missing_manual" tools:ignore="PluralsCandidate">%1$d local custom rule sets must be imported manually: %2$s</string>
+    <string name="rules_auto_update_title">Automatic rule set updates</string>
+    <string name="rules_auto_update_supporting">When enabled, checks on Wi-Fi only at your subscription update interval (24 hours by default). Updates while connected are queued as pending.</string>
+    <string name="rules_progress_label">Processing rule sets: %1$d / %2$d</string>
+    <string name="action_cancel_rules_task">Cancel task</string>
     <string name="notice_webdav_url_missing">Enter a WebDAV server URL first</string>
     <string name="notice_webdav_connected_existing">WebDAV connected; a backup exists</string>
     <string name="notice_webdav_connected_empty">WebDAV connected; no backup yet</string>
@@ -420,7 +426,7 @@
     <string name="notice_backup_uploaded">Backup uploaded (revision %1$d, %2$s)</string>
     <string name="notice_backup_up_to_date">Cloud is already up to date</string>
     <string name="notice_backup_failed">Backup failed</string>
-    <string name="notice_restore_done" tools:ignore="PluralsCandidate">Restored %1$d files; processed %2$d missing rule sets</string>
+    <string name="notice_restore_done" tools:ignore="PluralsCandidate">Restored %1$d files; missing rule sets will continue downloading in the background</string>
     <string name="notice_restore_failed">Restore failed</string>
     <string name="notice_backup_exported">Local backup exported (%1$s)</string>
     <string name="notice_backup_export_failed">Failed to export local backup</string>

@@ -285,6 +285,58 @@ class LibboxClientTest {
     }
 
     @Test
+    fun startCore_transitionWindowSuppressesContextCanceledAndEofUntilReconnectSucceeds() {
+        val filesDir = temporaryFolder.newFolder("start-transition-suppress").toPath()
+        // Marker is intentionally NOT running (stale/unavailable during startup window).
+        val runtime = FakeRuntimeBridge()
+        val factory = FakeBridgeFactory()
+        val client = LibboxClient(
+            filesDir = filesDir,
+            runtimeBridge = runtime,
+            commandFactory = factory,
+            reconnectDelaysMs = listOf(20L, 20L),
+            statusIntervalNanos = 1_000_000_000L,
+            logCapacity = 4,
+        )
+        try {
+            client.connect()
+            await { factory.bridges.size == 1 && client.connection.value == CoreConnectionState.CONNECTED }
+
+            // Pre-existing stale transient error is cleared by an explicit startCore().
+            client.reportExternalError(canceledMessage)
+            assertEquals(canceledMessage, client.lastError.value)
+            assertTrue(client.startCore())
+            await { runtime.startCount.get() == 1 }
+            assertNull("startCore must clear prior transient stream cancellation", client.lastError.value)
+
+            // Old CommandServer gets torn down by startOrReloadService while marker isn't ready yet.
+            factory.bridges[0].simulateDisconnect(canceledMessage)
+            await { factory.bridges.size >= 2 && client.connection.value == CoreConnectionState.CONNECTED }
+            assertNull("context canceled during startCore transition must be suppressed", client.lastError.value)
+
+            // Next connection is cut again with connections stream recv: EOF during transition.
+            factory.bridges[1].simulateDisconnect("connections stream recv: EOF")
+            await { factory.bridges.size >= 3 && client.connection.value == CoreConnectionState.CONNECTED }
+            assertNull("stream EOF during startCore transition must be suppressed", client.lastError.value)
+
+            // New server finishes starting and delivers a normal status frame.
+            factory.bridges[2].handler.onStatus(CoreStatusSnapshot(memoryBytes = 4096L, trafficAvailable = true))
+            await { client.status.value.memoryBytes == 4096L }
+            assertNull(client.lastError.value)
+
+            // Explicit stopCore clears the transition window; later cancellations with no live marker are real.
+            client.stopCore()
+            await { runtime.stopCount.get() == 1 }
+            client.connect()
+            await { factory.bridges.size >= 4 && client.connection.value == CoreConnectionState.CONNECTED }
+            factory.bridges.last().simulateDisconnect("connections stream recv: EOF")
+            await { client.lastError.value == "connections stream recv: EOF" }
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
     fun transientCanceledError_outsideReloadAndStoppedCore_isReportedThenClearedByNormalStatus() {
         val filesDir = temporaryFolder.newFolder("transient-visible").toPath()
         val runtime = FakeRuntimeBridge()

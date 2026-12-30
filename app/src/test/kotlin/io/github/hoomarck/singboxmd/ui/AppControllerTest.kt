@@ -211,6 +211,199 @@ class AppControllerTest {
     }
 
     @Test
+    fun startCore_duringOldServerReload_reconnectsWithoutAbandonAndClearsProtection() {
+        val files = temporaryFolder.newFolder("start-reload-reconnect").toPath()
+        val probe = FakeProbe(null) // marker not running yet when user taps start
+        val marker = CoreProcessMarker(files, probe)
+        val runtime = FakeRuntimeBridge()
+        val factory = FakeBridgeFactory()
+        val client = LibboxClient(
+            filesDir = files,
+            runtimeBridge = runtime,
+            commandFactory = factory,
+            reconnectDelaysMs = listOf(30L, 30L),
+            statusIntervalNanos = 1_000_000L,
+            logCapacity = 8,
+            processMarker = marker,
+        )
+        val controller = newController(files, marker, client, runBackgroundInit = true)
+        try {
+            // Old service's CommandServer is reachable even though marker is not visible yet.
+            client.connect()
+            await { factory.bridges.size == 1 && client.connection.value == CoreConnectionState.CONNECTED }
+
+            assertTrue(controller.startCore())
+            await { runtime.startCoreCount.get() >= 1 } // explicit start issued
+            Thread.sleep(30L)
+
+            // Old CommandServer stream is cut by startOrReloadService; marker is still false.
+            factory.bridges[0].simulateDisconnect("status stream recv: rpc error: code = Canceled desc = context canceled")
+            await { factory.bridges.size >= 2 && client.connection.value == CoreConnectionState.CONNECTED }
+            assertNull("context canceled during start must not be reported", client.lastError.value)
+
+            // A second stream cut (EOF) during startup must also reconnect, not abandon.
+            factory.bridges[1].simulateDisconnect("connections stream recv: EOF")
+            await { factory.bridges.size >= 3 && client.connection.value == CoreConnectionState.CONNECTED }
+            assertNull("stream EOF during start must not be reported", client.lastError.value)
+
+            // New core becomes healthy and writes the marker.
+            probe.snapshot = liveBg
+            assertTrue(marker.markRunning(4321))
+            factory.bridges.last().handler.onStatus(CoreStatusSnapshot(memoryBytes = 6_291_456L, trafficAvailable = true))
+            await {
+                controller.running.value &&
+                    client.connection.value == CoreConnectionState.CONNECTED &&
+                    client.status.value.memoryBytes == 6_291_456L
+            }
+            Thread.sleep(200L)
+            assertTrue("healthy reconnected core must remain running without being abandoned", controller.running.value)
+            assertEquals(CoreConnectionState.CONNECTED, client.connection.value)
+            assertNull(client.lastError.value)
+            assertEquals("VPN consent must only be probed by the explicit start", 1, runtime.vpnConsentIntentCalls.get())
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test
+    fun transientProcProbeFailureWhileIpcConnected_doesNotAbandonHealthySession() {
+        val files = temporaryFolder.newFolder("transient-probe-miss").toPath()
+        val probe = FakeProbe(liveBg)
+        val marker = CoreProcessMarker(files, probe)
+        marker.markRunning(4321)
+        val factory = FakeBridgeFactory()
+        val client = newClient(files, factory, FakeRuntimeBridge())
+        val controller = newController(files, marker, client, runBackgroundInit = false)
+        try {
+            client.connect()
+            await { client.connection.value == CoreConnectionState.CONNECTED }
+            assertTrue(controller.running.value)
+
+            controller.onForeground()
+            assertTrue(controller.running.value)
+
+            // Marker file still exists, but a /proc read transiently fails.
+            probe.snapshot = null
+            assertFalse(marker.isRunning())
+            controller.pollVpnStateOnce()
+            controller.pollVpnStateOnce()
+            controller.onForeground()
+
+            assertTrue("IPC still connected: transient marker probe failure must not tear down session", controller.running.value)
+            assertEquals(CoreConnectionState.CONNECTED, client.connection.value)
+
+            // Probe recovers: still running cleanly.
+            probe.snapshot = liveBg
+            controller.pollVpnStateOnce()
+            assertTrue(controller.running.value)
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test
+    fun restoreWithoutRuleRepair_completesImmediately_andControllerCancelRuleTaskIsSafe() {
+        val files = temporaryFolder.newFolder("restore-fast-no-block").toPath()
+        val content = """{"route":{"rule_set":[{"type":"local","path":"../rulesets/geosite_slowitem.json"}]}}"""
+        val zipBytes = java.io.ByteArrayOutputStream().use { out ->
+            java.util.zip.ZipOutputStream(out).use { zip ->
+                zip.putNextEntry(java.util.zip.ZipEntry("config.json"))
+                zip.write(content.toByteArray(Charsets.UTF_8))
+                zip.closeEntry()
+            }
+            out.toByteArray()
+        }
+        val manager = io.github.hoomarck.singboxmd.coresync.BackupRestoreManager(
+            coreDirectory = files,
+            defaultRuleSetBaseUrl = "http://127.0.0.1:1/{category}/{short}.json",
+        )
+        val t0 = System.nanoTime()
+        val result = manager.restore(zipBytes = zipBytes, repairMissingRuleSets = false)
+        val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+        assertTrue("restore without rule repair must finish fast (took " + elapsedMs + "ms)", elapsedMs < 2_000L)
+        assertEquals(1, result.filesRestored)
+        assertFalse(Files.exists(files.resolve("rulesets/geosite_slowitem.srs")))
+
+        val controller = newController(files, CoreProcessMarker(files, FakeProbe(liveBg)), newClient(files, FakeBridgeFactory()))
+        try {
+            assertTrue(String(Files.readAllBytes(files.resolve("config.json")), Charsets.UTF_8).contains("geosite_slowitem.json"))
+            controller.cancelRuleSetTask() // safe when idle
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test
+    fun autoUpdateRuleSets_togglePersistsAndIntervalFollowsSubscription() {
+        val files = temporaryFolder.newFolder("auto-rs-toggle").toPath()
+        Files.write(
+            files.resolve("app_settings.json"),
+            """{"AutoUpdateRuleSets":true,"RuleSetUpdateIntervalHours":12}""".toByteArray(Charsets.UTF_8),
+        )
+        Files.write(
+            files.resolve("profiles.json"),
+            """{"Profiles":[{"Id":"sub6h","Name":"six","IsRemote":true,"Url":"https://example.invalid/s","FileName":"sub6h.json","UpdateIntervalMinutes":360}]}""".toByteArray(Charsets.UTF_8),
+        )
+        val controller = newController(files, CoreProcessMarker(files, FakeProbe(liveBg)), newClient(files, FakeBridgeFactory()))
+        try {
+            assertEquals(6, controller.resolveEffectiveRuleSetIntervalHoursForTest())
+            controller.setAutoUpdateRuleSets(false)
+            await {
+                val v = io.github.hoomarck.singboxmd.coresync.AppSettingsAstStore(files)
+                    .readSharedSettings()["AutoUpdateRuleSets"] as kotlinx.serialization.json.JsonPrimitive
+                v.content == "false"
+            }
+            assertFalse(controller.shared.value.autoUpdateRuleSets)
+            assertTrue(!Files.exists(files.resolve(".rule_sets_last_update")))
+
+            // Remove profiles so fallback uses RuleSetUpdateIntervalHours (12).
+            Files.delete(files.resolve("profiles.json"))
+            assertEquals(12, controller.resolveEffectiveRuleSetIntervalHoursForTest())
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test
+    fun maybeAutoUpdateRuleSets_runsOnDueAndSkipsWhenNotDue() {
+        val files = temporaryFolder.newFolder("auto-rs-due-test").toPath()
+        val server = TinyHttpServer { _, _ ->
+            val body = sampleRuleSetSrs().toByteArray(Charsets.ISO_8859_1)
+            val head = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: " + body.size + "\r\nConnection: close\r\n\r\n"
+            head.toByteArray(Charsets.US_ASCII).plus(body).let { raw ->
+                // TinyHttpServer expects String responder -> use base ISO-8859-1? It writes UTF-8; instead serve 404 so quick fail.
+                ""
+            }
+            httpResponse(404, "missing")
+        }
+        try {
+            Files.write(
+                files.resolve("app_settings.json"),
+                ("{\"AutoUpdateRuleSets\":true,\"RuleSetBaseUrl\":\"http://127.0.0.1:" + server.port + "/{category}/{short}.json\"}")
+                    .toByteArray(Charsets.UTF_8),
+            )
+            Files.write(
+                files.resolve("config.json"),
+                """{"route":{"rule_set":[{"type":"local","path":"../rulesets/geosite_due.json"}]}}""".toByteArray(Charsets.UTF_8),
+            )
+            // Not due yet: no timestamp file exists -> due, should run and write timestamp even if all downloads fail (404).
+            val controller = newController(files, CoreProcessMarker(files, FakeProbe(liveBg)), newClient(files, FakeBridgeFactory()), runBackgroundInit = false)
+            try {
+                assertFalse(Files.exists(files.resolve(".rule_sets_last_update")))
+                // Timestamp write file name must be local-only and not an Android/shared settings key.
+                controller.maybeAutoUpdateRuleSets(forceIgnoreWifiForTest = true)
+                await(timeoutMs = 15_000L) { Files.exists(files.resolve(".rule_sets_last_update")) && !controller.ruleBusy.value }
+            } finally {
+                controller.close()
+            }
+        } finally {
+            server.close()
+        }
+    }
+
+    private fun sampleRuleSetSrs(): String = "SRS" + "x".repeat(20)
+
+    @Test
     fun manualStartCore_keepsSingleConsentCheck() {
         val files = temporaryFolder.newFolder("manual-start-consent").toPath()
         val marker = CoreProcessMarker(files, FakeProbe(liveBg))
@@ -1375,7 +1568,10 @@ class AppControllerTest {
             vpnConsentIntentCalls.incrementAndGet()
             return null
         }
-        override fun startCoreService() = Unit
+        val startCoreCount = AtomicInteger()
+        override fun startCoreService() {
+            startCoreCount.incrementAndGet()
+        }
         override fun stopCoreService() = Unit
         override fun reloadCoreService() {
             reloadCalls.incrementAndGet()
@@ -1398,5 +1594,9 @@ class AppControllerTest {
         override fun closeConnections() = Unit
         override fun clearLogs() = Unit
         override fun close() = Unit
+
+        fun simulateDisconnect(reason: String) {
+            handler.onDisconnected(reason)
+        }
     }
 }

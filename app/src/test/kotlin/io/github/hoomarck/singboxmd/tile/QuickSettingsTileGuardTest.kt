@@ -28,6 +28,20 @@ class QuickSettingsTileGuardTest {
     }
 
     @Test
+    fun longPressTileOpensMainActivityViaQsTilePreferencesFilter() {
+        val manifest = read("app/src/main/AndroidManifest.xml")
+        val activityBlock = Regex("""<activity\s+[^>]*android:name="\.MainActivity"[\s\S]*?</activity>""")
+            .find(manifest)?.value
+            ?: error("MainActivity is not registered in AndroidManifest.xml")
+
+        assertTrue("MainActivity must handle QS_TILE_PREFERENCES so tile long-press opens the main app screen", activityBlock.contains("android.service.quicksettings.action.QS_TILE_PREFERENCES"))
+        val tileBlock = Regex("""<service\s+[^>]*android:name="\.tile\.SingboxMdTileService"[\s\S]*?</service>""")
+            .find(manifest)?.value
+            ?: error("SingboxMdTileService is not registered")
+        assertFalse("TileService itself must not intercept QS_TILE_PREFERENCES", tileBlock.contains("QS_TILE_PREFERENCES"))
+    }
+
+    @Test
     fun onStartListeningNeverProbesVpnConsent() {
         val source = read("app/src/main/kotlin/io/github/hoomarck/singboxmd/tile/SingboxMdTileService.kt")
         val listening = source.substringAfter("override fun onStartListening()")

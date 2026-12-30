@@ -86,5 +86,12 @@ class UiModelsTest {
         assertEquals(AppLocales.SYSTEM, defaults.language)
         assertEquals("Rule", defaults.clashMode)
         assertFalse(defaults.enableIpv6)
+        assertTrue(defaults.autoUpdateRuleSets)
+        assertEquals(24, defaults.ruleSetUpdateIntervalHours)
+        val custom = parseSharedUiSettings(
+            JsonObject(mapOf("AutoUpdateRuleSets" to JsonPrimitive(false), "RuleSetUpdateIntervalHours" to JsonPrimitive(48))),
+        )
+        assertFalse(custom.autoUpdateRuleSets)
+        assertEquals(48, custom.ruleSetUpdateIntervalHours)
     }
 }

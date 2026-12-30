@@ -44,7 +44,7 @@ class SingboxMdVpnService : VpnService(), CommandServerHandler {
     private val workerScope = CoroutineScope(SupervisorJob() + workerExecutor.asCoroutineDispatcher())
     private val workMutex = Mutex()
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val processMarker by lazy { CoreProcessMarker(filesDir.toPath()) }
+    private val processMarker by lazy { CoreProcessMarker.forContext(this) }
 
     // Every START/RELOAD/STOP gets a monotonically increasing generation.
     // A cleanup task may touch the foreground notification / stopSelf only if
@@ -119,7 +119,7 @@ class SingboxMdVpnService : VpnService(), CommandServerHandler {
                     return@withLock
                 }
                 try {
-                    startOrReloadLocked(reload)
+                    startOrReloadLocked(reload, generation)
                 } catch (error: Throwable) {
                     val failure = error.message?.takeIf { it.isNotBlank() } ?: error.javaClass.simpleName
                     val current = VpnCommandPolicy.isCurrent(commandGeneration.get(), generation)
@@ -144,7 +144,10 @@ class SingboxMdVpnService : VpnService(), CommandServerHandler {
         }
     }
 
-    private fun startOrReloadLocked(reload: Boolean) {
+    private fun startOrReloadLocked(reload: Boolean, generation: Long) {
+        val alreadyRunning = !reload && coreStarted && commandServer != null
+        val pid = android.os.Process.myPid()
+        Log.i(TAG, "startOrReload begin generation=$generation pid=$pid reload=$reload alreadyRunning=$alreadyRunning")
         processMarker.clearFailure()
         if (VpnService.prepare(this) != null) throw IllegalStateException("Android VPN consent is missing or revoked")
         val kernelVersion = KernelVersion.parse(NativeCoreRuntime.version(applicationContext))
@@ -167,14 +170,18 @@ class SingboxMdVpnService : VpnService(), CommandServerHandler {
         } else {
             Log.i(TAG, "Starting core for ${prepared.profileName} on sing-box $kernelVersion")
         }
+        if (alreadyRunning) {
+            Log.i(TAG, "Core already running; refreshing marker/notification and reloading generation=$generation pid=$pid")
+        }
         server.startOrReloadService(prepared.runtime.json, overrides)
         if (destroyed) return
         coreStarted = true
-        processMarker.markRunning(android.os.Process.myPid())
+        val marked = processMarker.markRunning(pid)
         if (destroyed) processMarker.clear()
         requestTileRefresh()
         notification.showConnected()
         notification.startRateObservation()
+        Log.i(TAG, "Core start/reload complete generation=$generation pid=$pid reload=$reload markerWritten=$marked")
     }
 
     private fun enqueueStop(generation: Long, startId: Int?) {
@@ -264,10 +271,12 @@ class SingboxMdVpnService : VpnService(), CommandServerHandler {
         Log.i(TAG, "VPN permission revoked by system or another VPN")
         val generation = commandGeneration.incrementAndGet()
         // The system may kill :bg immediately after onRevoke(); clear the
-        // liveness hint and TUN synchronously before queuing worker cleanup.
+        // liveness hint, foreground notification and TUN synchronously before
+        // queuing worker cleanup (never wait on a blocked server.closeService()).
         coreStarted = false
         processMarker.clear()
         closeTun()
+        runCatching { notification.close(stopForeground = true) }
         requestTileRefresh()
         enqueueStop(generation, startId = null)
         super.onRevoke()

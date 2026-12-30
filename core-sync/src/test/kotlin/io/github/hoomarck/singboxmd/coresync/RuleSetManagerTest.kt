@@ -263,8 +263,14 @@ class RuleSetManagerTest {
         val firstSrs = manager.acquireRuleSet("geosite_example.json", coreRunning = true)
         assertEquals(RuleSetOutcome.PENDING, firstSrs.outcome)
         assertTrue(Files.exists(root.resolve("rulesets/.pending/geosite_example.srs")))
+        // Non-force repair must reuse the already-queued file instead of re-downloading.
+        val reuseQueued = manager.acquireRuleSet("geosite_example.json", coreRunning = true)
+        assertEquals(RuleSetOutcome.PENDING, reuseQueued.outcome)
+        assertEquals(RuleSetFormat.BINARY, reuseQueued.format)
+        assertEquals(manager.pendingDirectory.resolve("geosite_example.srs").toAbsolutePath().normalize(), reuseQueued.destination)
         srsAvailable = false
-        val newerJson = manager.acquireRuleSet("geosite_example.json", coreRunning = true)
+        // Explicit force update refreshes/replaces the queued representation.
+        val newerJson = manager.acquireRuleSet("geosite_example.json", coreRunning = true, force = true)
         assertEquals(RuleSetOutcome.PENDING, newerJson.outcome)
         assertEquals(RuleSetFormat.SOURCE, newerJson.format)
         assertEquals(listOf("geosite_example.json"), Files.newDirectoryStream(root.resolve("rulesets/.pending")).use { it.map { p -> p.fileName.toString() }.sorted() })
@@ -275,9 +281,9 @@ class RuleSetManagerTest {
         // Then queue source JSON, followed by a newer successfully recovered SRS.
         val queuedJson = manager.acquireRuleSet("geoip_example.json", coreRunning = true)
         assertEquals(RuleSetFormat.SOURCE, queuedJson.format)
-        assertEquals(RuleSetFormat.SOURCE, manager.acquireRuleSet("geoip_example.json", coreRunning = true).format)
+        assertEquals(RuleSetFormat.SOURCE, manager.acquireRuleSet("geoip_example.json", coreRunning = true, force = true).format)
         srsAvailable = true
-        val newerSrs = manager.acquireRuleSet("geoip_example.json", coreRunning = true)
+        val newerSrs = manager.acquireRuleSet("geoip_example.json", coreRunning = true, force = true)
         assertEquals(RuleSetOutcome.PENDING, newerSrs.outcome)
         assertEquals(RuleSetFormat.BINARY, newerSrs.format)
         assertEquals(listOf("geoip_example.srs"), Files.newDirectoryStream(root.resolve("rulesets/.pending")).use { it.map { p -> p.fileName.toString() }.sorted() })
@@ -543,6 +549,84 @@ class RuleSetManagerTest {
         assertFalse(RuleSetManager.validate("geosite_example.json", """{"rules":[]}""".toByteArray()))
         assertFalse(RuleSetManager.validate("geosite_example.json", """{"version":1,"rules":{}}""".toByteArray()))
         assertFalse(RuleSetManager.validate("geosite_example.json", "short".toByteArray()))
+    }
+
+
+    @Test
+    fun defaultClient_httpTemplateWithLocalProxy_succeedsViaProxyAfterDirectFails() {
+        val proxyServer = MockWebServer()
+        val srs = sampleSrs(88)
+        val seen = Collections.synchronizedList(ArrayList<String>())
+        proxyServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                seen.add(request.url.toString())
+                return if (request.target.contains("example.srs")) MockResponse(200, body = srs.decodeToString()) else MockResponse(404)
+            }
+        }
+        proxyServer.start()
+        try {
+            val root = temporaryFolder.newFolder("proxy-fallback-http").toPath()
+            writeFile(
+                root,
+                "running_config.json",
+                """{"inbounds":[{"type":"mixed","listen":"127.0.0.1","listen_port":__PORT__}]}""".replace("__PORT__", proxyServer.port.toString()),
+            )
+            assertEquals(listOf(proxyServer.port), RuleSetManager.discoverLocalProxyPorts(root))
+            val mgr = RuleSetManager(
+                coreDirectory = root,
+                client = null,
+                defaultBaseUrl = "http://127.0.0.1:1/geo/{category}/{short}.json",
+                localProxyPortsProvider = { listOf(proxyServer.port) },
+            )
+            val result = mgr.acquireRuleSet("geosite_example.json")
+            assertEquals(RuleSetOutcome.DOWNLOADED, result.outcome)
+            assertArrayEquals(srs, Files.readAllBytes(result.destination!!))
+            assertTrue("proxy server must have received HTTP proxy request: $seen", seen.isNotEmpty())
+        } finally {
+            proxyServer.close()
+        }
+    }
+
+    @Test
+    fun updateAll_onlyMissingAndParallel_runsConcurrentlyAndExcludesCustomFiles() {
+        val activeCount = java.util.concurrent.atomic.AtomicInteger(0)
+        val maxConcurrent = java.util.concurrent.atomic.AtomicInteger(0)
+        route { _ ->
+            val cur = activeCount.incrementAndGet()
+            maxConcurrent.updateAndGet { prev -> maxOf(prev, cur) }
+            Thread.sleep(180L)
+            activeCount.decrementAndGet()
+            MockResponse(200, body = sampleSrs(5).decodeToString())
+        }
+        val root = temporaryFolder.newFolder("parallel-update").toPath()
+        writeFile(
+            root,
+            "config.json",
+            """{"route":{"rule_set":[{"type":"local","path":"../rulesets/geosite_a.json"},{"type":"local","path":"../rulesets/geosite_b.json"},{"type":"local","path":"../rulesets/geosite_c.json"},{"type":"local","path":"../rulesets/geosite_d.json"},{"type":"local","path":"../rulesets/custom_local.json"}]}}""",
+        )
+        val progress = Collections.synchronizedList(ArrayList<Int>())
+        val results = manager(root).updateAll(
+            coreRunning = false,
+            force = false,
+            onlyMissing = true,
+            parallelism = 4,
+            onProgress = { done, _ -> progress.add(done) },
+        )
+        assertEquals("custom_local.json must be excluded from updatable downloads", 4, results.size)
+        assertTrue(results.all { it.succeeded })
+        assertTrue("expected concurrent execution with parallelism=4, observed max=" + maxConcurrent.get(), maxConcurrent.get() >= 3)
+        assertEquals(4, progress.last().toInt())
+
+        val allForced = manager(root).updateAll(coreRunning = false, force = true, onlyMissing = false)
+        assertEquals(4, allForced.size)
+    }
+
+    @Test
+    fun cancelInFlight_isSafeAndIdempotentWhenNothingRunning() {
+        val root = temporaryFolder.newFolder("cancel-idle").toPath()
+        val mgr = manager(root)
+        mgr.cancelInFlight()
+        mgr.cancelInFlight()
     }
 
     private fun syntheticResponse(request: Request, code: Int, body: ByteArray): Response =

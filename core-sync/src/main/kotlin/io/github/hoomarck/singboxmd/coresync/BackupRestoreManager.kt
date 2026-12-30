@@ -243,6 +243,7 @@ class BackupRestoreManager(
          * skip uploading imported data.
          */
         fromCloud: Boolean = responseEtag != null,
+        includeRunningConfigForRepair: Boolean = true,
     ): BackupRestoreResult {
         val entries = preserveWebDavPasswordIfNeeded(readAndValidateArchive(zipBytes))
         val manifest = tryReadManifest(zipBytes)
@@ -269,6 +270,7 @@ class BackupRestoreManager(
         }
 
         val missing = ArrayList<String>()
+        val missingCustom = ArrayList<String>()
         val repairs = ArrayList<RuleSetAcquireResult>()
         if (repairMissingRuleSets) {
             val manager = ruleSetManager ?: RuleSetManager(coreDirectory, defaultBaseUrl = defaultRuleSetBaseUrl)
@@ -282,22 +284,40 @@ class BackupRestoreManager(
                 activeConfigPath = resolveActiveProfilePath(),
                 enablePreMixin = preMixin,
                 enablePostMixin = postMixin,
-                includeRunningConfig = true,
+                includeRunningConfig = includeRunningConfigForRepair,
                 baseUrl = baseUrl,
             )
-            for (info in infos.filter { it.status == RuleSetStatus.MISSING }) {
-                missing.add(info.fileName)
-                repairs.add(
-                    manager.acquireRuleSet(
-                        fileName = info.fileName,
-                        coreRunning = coreRunning,
-                        force = false,
-                        baseUrl = baseUrl,
-                    ),
+            val missingInfos = infos.filter { it.status == RuleSetStatus.MISSING }
+            for (info in missingInfos) {
+                if (info.isUpdatable) missing.add(info.fileName) else missingCustom.add(info.fileName)
+            }
+            if (missing.isNotEmpty()) {
+                val acquired = manager.updateAll(
+                    coreRunning = coreRunning,
+                    baseUrl = baseUrl,
+                    activeConfigPath = resolveActiveProfilePath(),
+                    enablePreMixin = preMixin,
+                    enablePostMixin = postMixin,
+                    force = false,
+                    onlyMissing = true,
+                    onlyUpdatable = true,
                 )
+                val byStem = missing.associateWith { target ->
+                    val cat = RuleSetManager.getCategory(target)
+                    val bare = target.substringBeforeLast('.', target)
+                    if (cat.isNotEmpty()) "managed:" + bare.lowercase(Locale.ROOT) else "file:" + target.lowercase(Locale.ROOT)
+                }
+                for ((target, key) in byStem) {
+                    acquired.firstOrNull {
+                        val ic = RuleSetManager.getCategory(it.fileName)
+                        val ib = it.fileName.substringBeforeLast('.', it.fileName)
+                        val ik = if (ic.isNotEmpty()) "managed:" + ib.lowercase(Locale.ROOT) else "file:" + it.fileName.lowercase(Locale.ROOT)
+                        ik == key
+                    }?.let { repairs.add(it) }
+                }
             }
         }
-        return BackupRestoreResult(restored, manifest, newHash, computedState, missing, repairs)
+        return BackupRestoreResult(restored, manifest, newHash, computedState, missing, repairs, missingCustom)
     }
 
     private data class RestoreEntry(

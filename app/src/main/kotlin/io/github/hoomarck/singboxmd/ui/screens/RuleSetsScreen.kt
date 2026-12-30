@@ -22,6 +22,7 @@ import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -42,6 +43,7 @@ import io.github.hoomarck.singboxmd.ui.components.EmptyState
 import io.github.hoomarck.singboxmd.ui.components.ReloadBanner
 import io.github.hoomarck.singboxmd.ui.components.SectionHeader
 import io.github.hoomarck.singboxmd.ui.components.SmallStatusPill
+import io.github.hoomarck.singboxmd.ui.components.SettingSwitchRow
 import io.github.hoomarck.singboxmd.ui.format.formatBytes
 import io.github.hoomarck.singboxmd.ui.format.formatDateTime
 import io.github.hoomarck.singboxmd.ui.theme.Spacing
@@ -54,6 +56,8 @@ fun RuleSetsScreen(
     val ruleSets by controller.ruleSets.collectAsStateWithLifecycle()
     val pending by controller.pendingRuleCount.collectAsStateWithLifecycle()
     val busy by controller.ruleBusy.collectAsStateWithLifecycle()
+    val progress by controller.ruleProgress.collectAsStateWithLifecycle()
+    val shared by controller.shared.collectAsStateWithLifecycle()
     val running by controller.running.collectAsStateWithLifecycle()
     val reloadNeeded by controller.reloadNeeded.collectAsStateWithLifecycle()
 
@@ -118,8 +122,40 @@ fun RuleSetsScreen(
                     }
                 }
                 if (busy) {
-                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    LinearProgressIndicator(
+                        progress = {
+                            val p = progress
+                            if (p != null && p.total > 0) (p.completed.toFloat() / p.total).coerceIn(0f, 1f) else 0f
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        val p = progress
+                        Text(
+                            text = if (p != null && p.total > 0) stringResource(R.string.rules_progress_label, p.completed, p.total) else stringResource(R.string.backup_working),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        TextButton(onClick = controller::cancelRuleSetTask) {
+                            Text(stringResource(R.string.action_cancel_rules_task))
+                        }
+                    }
                 }
+            }
+        }
+        item(key = "auto_update_switch") {
+            AppCard(modifier = Modifier.fillMaxWidth()) {
+                SettingSwitchRow(
+                    title = stringResource(R.string.rules_auto_update_title),
+                    supporting = stringResource(R.string.rules_auto_update_supporting),
+                    checked = shared.autoUpdateRuleSets,
+                    onCheckedChange = controller::setAutoUpdateRuleSets,
+                    iconRes = R.drawable.ic_refresh,
+                )
             }
         }
         if (pending > 0) {

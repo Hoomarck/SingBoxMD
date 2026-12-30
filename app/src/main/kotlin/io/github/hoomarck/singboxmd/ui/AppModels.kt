@@ -70,6 +70,8 @@ data class SharedUiSettings(
     val enablePostMixin: Boolean = false,
     val clashMode: String = "Rule",
     val ruleSetBaseUrl: String = "",
+    val autoUpdateRuleSets: Boolean = true,
+    val ruleSetUpdateIntervalHours: Int = 24,
     val lastSelectedNodes: Map<String, String> = emptyMap(),
 )
 
@@ -87,12 +89,19 @@ fun parseSharedUiSettings(root: JsonObject): SharedUiSettings {
         enablePostMixin = bool("EnablePostMixin"),
         clashMode = string("ClashMode", "Rule").ifBlank { "Rule" },
         ruleSetBaseUrl = string("RuleSetBaseUrl"),
+        autoUpdateRuleSets = bool("AutoUpdateRuleSets", true),
+        ruleSetUpdateIntervalHours = (root["RuleSetUpdateIntervalHours"] as? JsonPrimitive)?.contentOrNull?.toDoubleOrNull()?.toInt()?.coerceIn(1, 8760) ?: 24,
         lastSelectedNodes = (root["LastSelectedNodes"] as? JsonObject)?.entries
             ?.mapNotNull { (k, v) -> (v as? JsonPrimitive)?.contentOrNull?.let { k to it } }
             ?.toMap()
             .orEmpty(),
     )
 }
+
+data class RuleProgressUi(
+    val completed: Int,
+    val total: Int,
+)
 
 /** User-facing transient message. [detail] is technical/raw text supplied at runtime. */
 data class UiNotice(
